@@ -1,7 +1,7 @@
 //! The real app router and SQLite behind its HTTP API, against the stand-in for 5ch
 //! (itest-server, started by each test on ports the OS chooses): the reload's HEAD gate, the
 //! board refresh, the rescue of the next thread, the image cache, and board-scoped NG rules.
-//! What the page does with these answers is tested in jsdom (client/src/page/*.test.ts) and,
+//! What the page does with these answers is tested in happy-dom (client/src/page/*.test.ts) and,
 //! from the page to SQLite in one go, in tests/page.rs.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fns
 use reqwest::Method;

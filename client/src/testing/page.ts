@@ -1,4 +1,4 @@
-// The page in jsdom: opened on the stand-in for the server (server.ts) at a path, found as a
+// The page in happy-dom: opened on the stand-in for the server (server.ts) at a path, found as a
 // person finds what is on it, and worked with events fired at it. The page tests sit in
 // src/page/ and end each test with `cleanup` (done here, after each test).
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'

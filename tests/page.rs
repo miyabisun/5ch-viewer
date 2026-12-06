@@ -1,31 +1,32 @@
 //! The built page in a real browser, for what only a browser's engine shows: where things lie
 //! and how big they are, scrolling, the colours the theme resolves to, the styles a phone gets,
-//! and the browser's own history and reload. The rest of the page is tested in jsdom
+//! and the browser's own history and reload. The rest of the page is tested in happy-dom
 //! (client/src/page/*.test.ts).
 //!
-//! One browser and one app at a time: the tests run one after another, in the order they are
-//! written. The app is itest-server (the real router on an in-memory database, with a stand-in
-//! for 5ch), serving the page from `client/build`: build it first (`cd client && bun run
-//! build`). A test that needs data of a given shape answers the page's fetches itself
-//! (`fake`, as the jsdom tests do); the others go to the app. After a test that failed, the
-//! next one gets an app of its own. `cargo test --test page -- <words>` runs the tests whose
+//! One `chrome-headless-shell` browser is shared across the run, driving up to four isolated
+//! `BrowserContext`s in parallel over direct CDP WebSocket. Read-only faked-API tests share one
+//! `itest-server` (the real router on an in-memory database, serving `client/build`: build it
+//! first with `cd client && bun run build`); tests that seed images or mutate database/mock state
+//! each get their own isolated `itest-server`. Set `CHROME_CDP_URL=ws://...` to reuse an already
+//! running `chrome-headless-shell`. `cargo test --test page -- <words>` runs the tests whose
 //! titles hold any of the words; `--skip <words>` leaves those out.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fn s
 use serde_json::{json, Value};
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use tokio::sync::Semaphore;
 
-use browser::Page;
+use browser::{Browser, Page};
 use itest::Itest;
 
 #[path = "support/browser.rs"]
 mod browser;
+#[path = "support/cdp.rs"]
+mod cdp;
 #[path = "support/itest.rs"]
 mod itest;
+
+/// Maximum number of concurrent `BrowserContext`s sharing the single browser process.
+const CONCURRENCY: usize = 4;
 
 type Run = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A test: its title, and what it does on the page and the app.
@@ -48,25 +49,31 @@ mod stack;
 #[path = "page/style.rs"]
 mod style;
 
-/// The tests, in the order they run.
-const PARTS: [&[Test]; 5] = [
-    layout::TESTS,
-    style::TESTS,
-    scroll::TESTS,
-    history::TESTS,
-    stack::TESTS,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fixture {
+    /// Read-only static/faked-API tests share one `itest-server`.
+    Shared,
+    /// Tests that seed images or mutate DB/mock state run against an isolated `itest-server`.
+    Isolated,
+}
+
+/// The test groups and their server isolation mode.
+const PARTS: [(Fixture, &[Test]); 6] = [
+    (Fixture::Shared, layout::TESTS),
+    (Fixture::Shared, style::TESTS),
+    (Fixture::Isolated, style::ISOLATED_TESTS),
+    (Fixture::Shared, scroll::TESTS),
+    (Fixture::Isolated, history::TESTS),
+    (Fixture::Isolated, stack::TESTS),
 ];
 
 /// What every document of the page runs first: the stand-in for the app's answers, and the
 /// finders and measures of the tests.
 const PAGE_JS: &str = include_str!("support/page.js");
 
-/// The script that sets the answers of the stand-in, while one is set.
-static FAKED: Mutex<Option<String>> = Mutex::new(None);
-
 /// Has the documents the page opens from now on answer their fetches of /api/* from
 /// `routes` (`[{method?, path | pattern, json, status?}]`, the first that matches), as the
-/// jsdom tests' fake server does.
+/// happy-dom tests' fake server does.
 async fn fake(page: &Page, routes: Value) {
     fake_js(page, &format!("window.__routes = {routes};")).await;
 }
@@ -74,26 +81,11 @@ async fn fake(page: &Page, routes: Value) {
 /// As [`fake`], with the documents running `script` to set `window.__routes`: a route may
 /// then answer with `answer(asked)` (`{method, path, body}`) and keep state in the document.
 async fn fake_js(page: &Page, script: &str) {
-    unfake(page).await;
-    let added = page
-        .cdp(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": script}),
-        )
-        .await;
-    *FAKED.lock().unwrap() = added["identifier"].as_str().map(str::to_owned);
-}
-
-/// Has the documents the page opens from now on fetch from the app.
-async fn unfake(page: &Page) {
-    let faked = FAKED.lock().unwrap().take();
-    if let Some(identifier) = faked {
-        page.cdp(
-            "Page.removeScriptToEvaluateOnNewDocument",
-            json!({"identifier": identifier}),
-        )
-        .await;
-    }
+    page.cdp(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source": script}),
+    )
+    .await;
 }
 
 /// Opens `path` of the app.
@@ -125,11 +117,16 @@ async fn hidden(page: &Page, element: &str) {
 async fn until_is(page: &Page, what: &str, script: &str, want: Value) {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let value = page.js(script, Value::Null).await;
-        if value == want {
-            return;
+        match page.try_js(script, Value::Null).await {
+            Ok(value) if value == want => return,
+            Ok(value) => {
+                assert!(Instant::now() < deadline, "{what}: {value}, not {want}");
+            }
+            Err(error) if cdp::is_transient_eval_error(&error) && Instant::now() < deadline => {}
+            Err(error) => {
+                panic!("the page could not run `{script}` while waiting for {what}: {error}");
+            }
         }
-        assert!(Instant::now() < deadline, "{what}: {value}, not {want}");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -267,13 +264,13 @@ fn said(panic: &(dyn std::any::Any + Send)) -> String {
 async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let chosen = chosen(&args);
-    let tests: Vec<&Test> = PARTS
+    let tests: Vec<(Fixture, &Test)> = PARTS
         .iter()
-        .flat_map(|part| part.iter())
-        .filter(|test| chosen(test.0))
+        .flat_map(|&(fixture, part)| part.iter().map(move |test| (fixture, test)))
+        .filter(|(_, test)| chosen(test.0))
         .collect();
     if args.iter().any(|arg| arg == "--list") {
-        for (title, _) in &tests {
+        for (_, (title, _)) in &tests {
             println!("{title}: test");
         }
         return std::process::ExitCode::SUCCESS;
@@ -290,41 +287,54 @@ async fn main() -> std::process::ExitCode {
         "the page is not built: run `bun run build` in client/ first"
     );
     let began = Instant::now();
-    let page = Arc::new(Page::start(&[PAGE_JS]).await);
-    let mut serving: Option<Arc<Itest>> = None;
+    let shared_app = if tests.iter().any(|(fixture, _)| *fixture == Fixture::Shared) {
+        Some(Arc::new(
+            tokio::task::spawn_blocking(Itest::start).await.unwrap(),
+        ))
+    } else {
+        None
+    };
+    let browser = Arc::new(Browser::start().await);
+    let limit = Arc::new(Semaphore::new(CONCURRENCY));
+
+    let mut handles = Vec::with_capacity(count);
+    for (fixture, &(title, test)) in tests {
+        let browser = Arc::clone(&browser);
+        let limit = Arc::clone(&limit);
+        let shared = shared_app.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = limit.acquire_owned().await.unwrap();
+            let app = match fixture {
+                Fixture::Shared => shared.expect("shared itest-server started"),
+                Fixture::Isolated => {
+                    Arc::new(tokio::task::spawn_blocking(Itest::start).await.unwrap())
+                }
+            };
+            let page = Arc::new(browser.new_page(&[PAGE_JS]).await);
+            // each test begins in an isolated BrowserContext in a 1280 by 720 light window
+            page.look("light", 1280, 720, 1.0, false).await;
+            let started = Instant::now();
+            let ran = tokio::spawn(test(Arc::clone(&page), Arc::clone(&app))).await;
+            let took = started.elapsed().as_secs_f64();
+            page.close().await;
+            drop(app);
+            (title, ran, took)
+        }));
+    }
+
     let mut failed = Vec::new();
-    for (title, test) in tests {
-        let app = serving
-            .get_or_insert_with(|| Arc::new(Itest::start()))
-            .clone();
-        // each test begins on an empty app and a page of no state, in a window of 1280 by 720
-        // in the light, that takes no touches and fetches from the app
-        for side in [&app.app, &app.mock] {
-            app.post(&format!("{side}/_control/reset"), Value::Null)
-                .await;
-        }
-        unfake(&page).await;
-        visit(&page, &app, "/favicon.svg").await;
-        page.js("localStorage.clear(); sessionStorage.clear();", Value::Null)
-            .await;
-        page.look("light", 1280, 720, 1.0, false).await;
-        page.touches(false).await;
-        let began = Instant::now();
-        let ran = tokio::spawn(test(page.clone(), app)).await;
-        let took = began.elapsed().as_secs_f64();
+    for handle in handles {
+        let (title, ran, took) = handle.await.unwrap();
         match ran {
             Ok(()) => println!("test {title} ... ok ({took:.2}s)"),
             Err(error) => {
                 println!("test {title} ... FAILED: {}", said(&*error.into_panic()));
-                failed.push(*title);
-                // after a test that failed, the next one gets an app of its own
-                serving = None;
+                failed.push(title);
             }
         }
     }
-    drop(serving);
-    let page = Arc::try_unwrap(page).ok().unwrap();
-    page.close().await;
+    drop(shared_app);
+    Arc::try_unwrap(browser).ok().unwrap().close().await;
     let seconds = began.elapsed().as_secs_f64();
     if failed.is_empty() {
         println!("\ntest result: ok. {count} passed; 0 failed; finished in {seconds:.2}s\n");

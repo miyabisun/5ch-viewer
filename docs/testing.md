@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Rust 単体 | `cargo test` | パーサ / DB / dat 保存・板同期対象のロジック | 実 DB(:memory:)・HTTP なし |
 | フロント単体 | `cd client && bun run test` (vitest) | 純関数(name 整形 等)。`src/lib/*.test.js` | なし |
-| 画面(jsdom) | `cd client && bun run test` (vitest + jsdom) | 文言・出し分け・メニュー・送る要求・状態の移り変わり。`src/page/*.test.ts` | 試験の中の偽の応答(`src/testing/server.ts`) |
+| 画面(happy-dom) | `cd client && bun run test` (vitest + happy-dom) | 文言・出し分け・メニュー・送る要求・状態の移り変わり。`src/page/*.test.ts` | 試験の中の偽の応答(`src/testing/server.ts`) |
 | API 総合 | `cargo test --test backend` | 実ルーター → 実 DB → 5ch モックの HTTP の一気通貫 | itest-server(:memory: DB + 5ch モック) |
 | 画面(実ブラウザ) | `cargo test --test page` | 配置・大きさ・スクロール・解決された色・端末ごとのスタイル・ブラウザの履歴と再読み込み、画面から実 DB までの一気通貫 | itest-server。形の決まったデータが要る試験はページ内の偽の応答 |
 | 配布イメージ | `docker build -t viewer-of-5ch:test . && bash tests/smoke-image.sh viewer-of-5ch:test` | API・SPA・同梱実行ファイルの起動と依存 | 新規コンテナ(本番データなし) |
@@ -25,13 +25,15 @@ cargo fmt --check && cargo clippy --locked --all-targets --all-features -- -D wa
 ## 画面(実ブラウザ)の動かし方
 
 `tests/page.rs`(`harness = false` の自前の runner)が、Chrome for Testing の
-`chrome-headless-shell` と同じ版の `chromedriver` を 1 つずつ起こし、W3C WebDriver の HTTP を
-直に呼んで試験を書いた順に 1 本ずつ流す。browser は `bin/browser`(python3 の標準 library だけ)が
-版と SHA-256 を固定して `${XDG_CACHE_HOME:-~/.cache}/chrome-for-testing/<版>/` へ取る(在れば network に出ない)。
-`bin/test_browser.py` がその取り方を確かめる。
+`chrome-headless-shell` を 1 プロセスだけ起こし、Chrome DevTools Protocol (CDP) の
+WebSocket へ直結して、隔離された `BrowserContext` で最大 4 本まで並列に流す。browser は
+`bin/browser`(python3 の標準 library だけ)が版と SHA-256 を固定して
+`${XDG_CACHE_HOME:-~/.cache}/chrome-for-testing/<版>/` へ取る(在れば network に出ない)。
+`bin/test_browser.py` がその取り方を、`tests/cdp.rs` が CDP ヘルパーの純関数を確かめる。
 
-- アプリは itest-server を OS が選ぶ空き port で起こす(`tests/support/itest.rs`)。画像キャッシュと cookie は一時 directory。
+- アプリは itest-server を OS が選ぶ空き port で起こす(`tests/support/itest.rs`)。画像キャッシュと cookie は一時 directory。読み取り専用の試験は 1 つの itest-server を共有し、画像投入や DB/モックの状態を変える試験はそれぞれ独立した itest-server を持つ。
 - 形の決まったデータ(ワッチョイ名・長い ID・多数のレス)が要る試験は、ページ内の `fetch` を `tests/support/page.js` の偽の応答に差し替える(`fake`)。
+- 環境変数 `CHROME_CDP_URL=ws://...` を渡すと、起動済みの `chrome-headless-shell` に接続して流せる。
 - `cargo test --test page -- <語>` で題に語を含む試験だけ、`--skip <語>` で除く。
 
 ## 5ch アクセスの差し替え

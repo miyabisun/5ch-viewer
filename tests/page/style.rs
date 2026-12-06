@@ -436,10 +436,6 @@ pub const TESTS: &[Test] = &[
         follows_the_os
     ),
     test!(
-        "image viewer darkens theme-color while open and restores it on close",
-        image_viewer_darkens
-    ),
-    test!(
         "installed app keeps theme-color on the manifest backdrop",
         manifest_backdrop
     ),
@@ -472,3 +468,9 @@ pub const TESTS: &[Test] = &[
         anchor_tree_indents
     ),
 ];
+
+/// Style tests that seed `itest-server`'s image cache and therefore run against an isolated server.
+pub const ISOLATED_TESTS: &[Test] = &[test!(
+    "image viewer darkens theme-color while open and restores it on close",
+    image_viewer_darkens
+)];

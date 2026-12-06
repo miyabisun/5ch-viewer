@@ -2,7 +2,7 @@
 //
 // The tests that need data of a given shape (wacchoi names, long IDs, many posts) answer the
 // page's fetches of /api/* from `window.__routes`, which tests/page.rs sets before the page
-// opens, as the jsdom tests do with their fake server: nothing reaches the app for those. With
+// opens, as the happy-dom tests do with their fake server: nothing reaches the app for those. With
 // no routes set, fetch goes to the app (the real router on an in-memory database).
 // `window.t` holds the finders and measures the tests use.
 ;(() => {
