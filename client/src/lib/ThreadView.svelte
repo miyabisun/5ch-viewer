@@ -111,8 +111,13 @@
     scheduleOlderBatch()
   }
 
-  function settleInitialView(boundary) {
-    if (destroyed || !threadBody || !boundary.isConnected) return
+  function settleInitialView() {
+    if (destroyed || !threadBody) return
+    const boundary = threadBody.querySelector('[data-testid="read-boundary"]')
+    if (!boundary) {
+      restored = false
+      return
+    }
     const bodyRect = threadBody.getBoundingClientRect()
     const boundaryBelowViewport = boundary.getBoundingClientRect().bottom > bodyRect.bottom
 
@@ -128,7 +133,7 @@
     if (threadBody.scrollHeight <= threadBody.clientHeight && appendOlderBatch()) {
       settleFrame = requestAnimationFrame(() => {
         settleFrame = null
-        settleInitialView(boundary)
+        settleInitialView()
       })
       return
     }
@@ -244,14 +249,22 @@
   }
 
   // Reload from 5ch (GET reload: HEAD-gated dat fetch), then add the new posts on
-  // top. Shared by the footer refresh button and the post write. Neither moves
-  // the screen, the read position nor the baseline: posts already rendered stay,
-  // and the post at the top of the screen is held in place.
+  // top. Shared by the footer refresh button and the post write. Once the initial
+  // view has settled, posts already rendered stay and the post at the top of the
+  // screen is held in place. Before the first boundary renders (e.g., an empty
+  // thread gaining posts for the first time), fall back to the initial entry view.
   async function reloadAndFetch() {
     await runReload()
     if (destroyed) return
     const nextData = await api.getDat(fav.server, fav.board, fav.thread_id)
     if (destroyed) return
+    if (!restored || !trackingReady) {
+      applyTimeline(nextData)
+      await tick()
+      if (destroyed) return
+      onupdate()
+      return
+    }
     const anchor = captureAnchor()
     applyTimeline(nextData, visibleRes.at(-1)?.num ?? null)
     await tick()
@@ -329,22 +342,19 @@
 
   // If the new section fills the viewport, place its boundary at the bottom.
   // Otherwise show enough real older posts to fill the viewport naturally.
+  // Complete initial restoration only once `read-boundary` renders, so a thread
+  // opened with 0 stored posts keeps `restored` and `trackingReady` false until
+  // posts arrive.
   $effect(() => {
-    if (!data || restored) return
+    if (!data || restored || readBoundaryNum == null || !threadBody) return
+    if (!threadBody.querySelector('[data-testid="read-boundary"]')) return
     restored = true
     restoreFrame = requestAnimationFrame(() => {
       restoreFrame = null
       if (destroyed || !threadBody) return
-      const boundary = threadBody.querySelector('[data-testid="read-boundary"]')
-      if (!boundary) {
-        // An empty stored dat can later gain posts through manual refresh. Keep
-        // progress tracking live so those newly-created cards are observed.
-        trackingReady = true
-        return
-      }
       settleFrame = requestAnimationFrame(() => {
         settleFrame = null
-        settleInitialView(boundary)
+        settleInitialView()
       })
     })
   })

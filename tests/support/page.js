@@ -22,7 +22,11 @@
     let answer = route ?? { status: 404, json: { error: 'no route' } }
     if (route?.answer) {
       const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-      answer = { json: route.answer({ method, path: url.pathname, body }) }
+      const result = route.answer({ method, path: url.pathname, body })
+      answer =
+        result && typeof result === 'object' && typeof result.status === 'number' && 'json' in result
+          ? result
+          : { json: result }
     }
     return new Response(JSON.stringify(answer.json ?? null), {
       status: answer.status ?? 200,

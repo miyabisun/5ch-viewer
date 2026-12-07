@@ -392,6 +392,314 @@ async fn refresh_top(page: Arc<Page>, app: Arc<Itest>) {
     keeps_the_screen_still(&page, &app, TOP, false).await;
 }
 
+/// Stateful mock server starting with 0 stored posts (`fail_reloads` failures before delivering
+/// 200 posts on reload).
+fn empty_server(fail_reloads: u32) -> String {
+    format!(
+        "{{ const post = (num) => ({{ num, name: '名無し', mail: '', \
+              date: `2025/01/01 00:00 ID:x${{num}}`, \
+              body: `本文${{num}}<br>行2`, id: `x${{num}}`, own: false }}); \
+            const state = {{ res: [], read_res: 0, progress: [], reloads: 0 }}; \
+            window.__state = state; \
+            const meta = {{ server: 'egg', board: 'applism', board_name: 'アプリ', thread_id: '1771127145', \
+              title: '未取得スレ', rating: 0, status: 'active' }}; \
+            window.__routes = [ \
+              {{ path: '/api/favorites', answer: () => [{{ ...meta, res_count: state.res.length, \
+                  read_res: state.read_res, own_res: [] }}] }}, \
+              {{ pattern: '/dat$', answer: () => ({{ title: meta.title, res_count: state.res.length, \
+                  read_res: state.read_res, status: 'active', mosaic_urls: [], res: state.res }}) }}, \
+              {{ pattern: '/reload$', answer: () => {{ state.reloads += 1; \
+                  if (state.reloads <= {fail_reloads}) {{ \
+                    return {{ status: 502, json: {{ error: 'upstream error' }} }}; \
+                  }} \
+                  if (state.res.length === 0) {{ \
+                    state.res = Array.from({{ length: 200 }}, (_, i) => post(i + 1)); \
+                  }} \
+                  return {{ res_count: state.res.length, read_res: state.read_res, status: 'active' }}; }} }}, \
+              {{ pattern: '/progress$', answer: ({{ method, body }}) => {{ if (method === 'POST') {{ \
+                  state.progress.push(body.read_res); state.read_res = Math.max(state.read_res, body.read_res); }} \
+                  return {{ ok: true }}; }} }}, \
+              {{ pattern: '^/api/(ng-ids|ng-words|ng-wacchoi)$', json: [] }}, \
+            ]; }}"
+    )
+}
+
+/// Checks that 200 newly fetched posts in an initially empty thread settle at `read-boundary`
+/// near res 1 and do not jump to res 200. Returns the highest initially visible res number.
+async fn assert_empty_200_at_boundary(page: &Page) -> u64 {
+    page.until(
+        "200 posts and read-boundary",
+        "return t.$('[data-testid=\"read-boundary\"]') !== null && \
+           document.querySelectorAll('.thread-body > .res').length === 200;",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "read-boundary settles at the bottom of the thread body",
+        "const body = t.$('.thread-body'); \
+         const view = body.getBoundingClientRect(); \
+         const marker = t.$('[data-testid=\"read-boundary\"]').getBoundingClientRect(); \
+         return body.scrollTop > 0 && marker.top >= view.top && \
+           marker.bottom <= view.bottom + 1 && view.bottom - marker.bottom <= 24;",
+        Value::Null,
+    )
+    .await;
+    page.js(SETTLE, Value::Null).await;
+
+    let on_screen = page.js(ON_SCREEN, Value::Null).await;
+    let nums: Vec<u64> = on_screen
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_u64().unwrap())
+        .collect();
+    assert!(nums.contains(&1), "res 1 should be on screen: {nums:?}");
+    assert!(
+        !nums.contains(&200),
+        "res 200 must not be on screen: {nums:?}"
+    );
+    let shown_max = *nums.iter().max().unwrap();
+    assert!(
+        shown_max < 30,
+        "only posts near res 1 should be visible initially, got max {shown_max} ({nums:?})"
+    );
+    shown_max
+}
+
+async fn assert_leave_saves_200(page: &Page, expected_read: u64) {
+    click(page, "t.$('[data-testid=\"tab-favorites\"]')", "left").await;
+    page.until(
+        "the position is saved",
+        "return window.__state.progress.length > 0;",
+        Value::Null,
+    )
+    .await;
+    until_is(
+        page,
+        "the saved position matches visible posts near res 1",
+        "return window.__state.read_res;",
+        json!(expected_read),
+    )
+    .await;
+    page.until(
+        "the list shows 200 posts",
+        "return t.$('.list-pane .thread')?.textContent.includes('アプリ 200');",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn empty_initial_fetch_200(page: Arc<Page>, app: Arc<Itest>) {
+    page.look("light", 390, 700, 1.0, false).await;
+    fake_js(&page, &empty_server(0)).await;
+    visit(&page, &app, "/").await;
+    click(&page, "t.$('.list-pane .thread')", "left").await;
+    let shown_max = assert_empty_200_at_boundary(&page).await;
+    assert_leave_saves_200(&page, shown_max).await;
+}
+
+async fn empty_manual_refresh_200(page: Arc<Page>, app: Arc<Itest>) {
+    page.look("light", 390, 700, 1.0, false).await;
+    fake_js(&page, &empty_server(2)).await;
+    visit(&page, &app, "/").await;
+    click(&page, "t.$('.list-pane .thread')", "left").await;
+    shows(&page, "t.$('[data-testid=\"refresh-error\"]')").await;
+    page.js(SETTLE, Value::Null).await;
+
+    let refresh_btn = "[...t.$('.detail-pane').querySelectorAll('button')].find((b) => \
+        b.textContent.trim() === '更新' || b.getAttribute('aria-label') === '更新')";
+    // Second reload still fails (0 posts remain): initial placement stays pending.
+    click(&page, refresh_btn, "left").await;
+    page.until(
+        "second reload failed",
+        "return window.__state.reloads === 2 && !t.$('.detail-pane button[aria-label=\"更新\"]')?.disabled;",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        page.js(
+            "return document.querySelectorAll('.thread-body > .res').length;",
+            Value::Null,
+        )
+        .await,
+        json!(0),
+        "0 posts remain after failed manual refresh"
+    );
+
+    // Third reload delivers 200 posts: settles at read-boundary near res 1 and clears the error.
+    click(&page, refresh_btn, "left").await;
+    page.until(
+        "refresh error cleared",
+        "return t.$('[data-testid=\"refresh-error\"]') === null;",
+        Value::Null,
+    )
+    .await;
+    let initial_max = assert_empty_200_at_boundary(&page).await;
+
+    // Scrolling upward from res 1 advances cleanly to newer posts without jumping to 200.
+    page.js("t.$('.thread-body').scrollBy(0, -300);", Value::Null)
+        .await;
+    page.js(SETTLE, Value::Null).await;
+    let after_scroll = page.js(ON_SCREEN, Value::Null).await;
+    let after_max = after_scroll
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_u64().unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        after_max > initial_max && after_max < 200,
+        "scrolling up from res 1 should advance smoothly ({initial_max} -> {after_max})"
+    );
+    assert_leave_saves_200(&page, after_max).await;
+}
+
+async fn open_stateful_60_posts(page: &Page, app: &Itest, scroll: &str) -> (Value, Value, u64) {
+    page.look("light", 390, 700, 1.0, false).await;
+    fake_js(page, SERVER).await;
+    visit(page, app, "/").await;
+    page.js("sessionStorage.removeItem('state');", Value::Null)
+        .await;
+    page.history("refresh").await;
+    click(page, "t.$('.list-pane .thread')", "left").await;
+    shows(page, "t.$('.thread-body > .res')").await;
+    page.until(
+        "60 posts",
+        "return t.$('[data-testid=\"read-boundary\"]') && \
+           document.querySelectorAll('.thread-body > .res').length === 60;",
+        Value::Null,
+    )
+    .await;
+    page.js(SETTLE, Value::Null).await;
+    let at_entry = page.js(ON_SCREEN, Value::Null).await;
+
+    page.js(scroll, Value::Null).await;
+    page.js(SETTLE, Value::Null).await;
+    let before = page.js(ON_SCREEN, Value::Null).await;
+    let unread_before = page
+        .js(
+            "return document.querySelectorAll('.thread-body > .res.unread').length;",
+            Value::Null,
+        )
+        .await
+        .as_u64()
+        .unwrap();
+    (at_entry, before, unread_before)
+}
+
+async fn assert_bulk_200_position_and_read(
+    page: &Page,
+    at_entry: &Value,
+    before: &Value,
+    unread_before: u64,
+) {
+    let anchor = &before[0];
+    let top = page
+        .js(
+            "const n = t.$(`.thread-body > .res[data-res=\"${arguments[0]}\"]`); \
+             return n.getBoundingClientRect().top - t.$('.thread-body').getBoundingClientRect().top;",
+            json!([anchor[0]]),
+        )
+        .await;
+    let moved = top.as_f64().unwrap() - anchor[1].as_f64().unwrap();
+    assert!(moved.abs() <= 1.0, "the post at the top moved by {moved}");
+
+    let first = page
+        .js(
+            "const first = t.$('.thread-body > .res'); \
+             return [first.dataset.res, first.classList.contains('unread')];",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(first, json!(["260", true]), "newest post is 260 unread");
+    let unread_after = page
+        .js(
+            "return document.querySelectorAll('.thread-body > .res.unread').length;",
+            Value::Null,
+        )
+        .await
+        .as_u64()
+        .unwrap();
+    assert_eq!(unread_after, unread_before + 200, "200 new unread posts");
+
+    let after = page.js(ON_SCREEN, Value::Null).await;
+    let after_nums: Vec<u64> = after
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_u64().unwrap())
+        .collect();
+    assert!(
+        !after_nums.contains(&260),
+        "post 260 must remain off screen: {after_nums:?}"
+    );
+    let shown = [at_entry, before, &after]
+        .iter()
+        .flat_map(|list| list.as_array().unwrap().clone())
+        .map(|row| row[0].as_u64().unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        shown < 260,
+        "off-screen bulk arrivals must not be read: {shown}"
+    );
+
+    click(page, "t.$('[data-testid=\"tab-favorites\"]')", "left").await;
+    page.until(
+        "the position is saved",
+        "return window.__state.progress.length > 0;",
+        Value::Null,
+    )
+    .await;
+    until_is(
+        page,
+        "the saved position excludes off-screen bulk arrivals",
+        "return window.__state.read_res;",
+        json!(shown),
+    )
+    .await;
+    page.until(
+        "the list shows 260 posts",
+        "return t.$('.list-pane .thread')?.textContent.includes('アプリ 260');",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn keeps_the_screen_still_on_bulk_refresh(page: &Page, app: &Itest, scroll: &str) {
+    let (at_entry, before, unread_before) = open_stateful_60_posts(page, app, scroll).await;
+    page.js(
+        "window.__state.arrivals = Array.from({ length: 200 }, (_, i) => window.__post(61 + i)); \
+         window.__save();",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "[...t.$('.detail-pane').querySelectorAll('button')].find((b) => \
+           b.textContent.trim() === '更新' || b.getAttribute('aria-label') === '更新')",
+        "left",
+    )
+    .await;
+    page.until(
+        "post 260",
+        "return t.$('.thread-body > .res[data-res=\"260\"]') !== null;",
+        Value::Null,
+    )
+    .await;
+    page.js(SETTLE, Value::Null).await;
+    assert_bulk_200_position_and_read(page, &at_entry, &before, unread_before).await;
+}
+
+async fn refresh_bulk_200_inside(page: Arc<Page>, app: Arc<Itest>) {
+    keeps_the_screen_still_on_bulk_refresh(&page, &app, INSIDE).await;
+}
+
+async fn refresh_bulk_200_top(page: Arc<Page>, app: Arc<Itest>) {
+    keeps_the_screen_still_on_bulk_refresh(&page, &app, TOP).await;
+}
+
 pub const TESTS: &[Test] = &[
     test!(
         "phone: clamps the boundary to the newest post and fills the short view with older posts",
@@ -432,5 +740,21 @@ pub const TESTS: &[Test] = &[
     test!(
         "phone: the refresh button keeps the screen still when at the top",
         refresh_top
+    ),
+    test!(
+        "phone: initial auto-fetch of 200 posts on an empty thread settles at the read boundary without marking 200 read",
+        empty_initial_fetch_200
+    ),
+    test!(
+        "phone: manual refresh of 200 posts after empty-thread reload failures settles at the read boundary without marking 200 read",
+        empty_manual_refresh_200
+    ),
+    test!(
+        "phone: bulk refresh of 200 posts keeps the screen still inside the unread section without marking off-screen posts read",
+        refresh_bulk_200_inside
+    ),
+    test!(
+        "phone: bulk refresh of 200 posts keeps the screen still at the top without marking off-screen posts read",
+        refresh_bulk_200_top
     ),
 ];

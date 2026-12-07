@@ -126,3 +126,199 @@ test('switching threads cancels the previous view restoration frames', async () 
   expect(screen.getByTestId('thread-title').textContent).toBe(secondFav.title)
   expect(frames.size).toBe(0)
 })
+
+test('0-post reload failure followed by 200-post refresh settles read-boundary and blocks premature read tracking', async () => {
+  const emptyFav = { ...FAV, res_count: 0, read_res: 0 }
+  let reloadCalls = 0
+  let count = 0
+  const saved: number[] = []
+
+  const frames = new Map<number, FrameRequestCallback>()
+  let nextFrameId = 1
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextFrameId++
+    frames.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id))
+  const runAllFrames = () => {
+    while (frames.size > 0) {
+      const jobs = [...frames.values()]
+      frames.clear()
+      for (const callback of jobs) callback(performance.now())
+    }
+  }
+
+  const scrollIntoView = vi.fn()
+  Element.prototype.scrollIntoView = scrollIntoView
+
+  const api = setup(emptyFav)
+    .on('/api/favorites', () => [{ ...emptyFav, res_count: count }])
+    .on(/\/api\/favorites\/.+\/dat$/, () => datResponse({ ...emptyFav, res_count: count }))
+    .on(/\/api\/favorites\/.+\/reload$/, () => {
+      reloadCalls += 1
+      if (reloadCalls <= 2) {
+        return { status: 502, json: { error: 'upstream error' } }
+      }
+      count = 200
+      return { res_count: 200, read_res: 0, status: 'active' }
+    })
+    .on(/\/api\/favorites\/.+\/progress$/, ({ method, body }: Asked) => {
+      if (method === 'POST') saved.push(body.read_res)
+      return { ok: true }
+    })
+
+  open(api, THREAD_PATH)
+  await until(() => expect(screen.getByTestId('refresh-error')).not.toBeNull())
+  expect(posts()).toHaveLength(0)
+  // No initial-view restore frame should be scheduled while 0 posts are rendered.
+  expect(frames.size).toBe(0)
+
+  const detail = $('.detail-pane') as HTMLElement
+  const refreshBtn = within(detail).getByRole('button', { name: '更新' }) as HTMLButtonElement
+
+  // Second reload also fails (stays 0 posts): still no initial-view restore.
+  await click(refreshBtn)
+  await until(() => expect(reloadCalls).toBe(2))
+  await until(() => expect(refreshBtn.disabled).toBe(false))
+  expect(posts()).toHaveLength(0)
+  expect(frames.size).toBe(0)
+
+  // Third reload succeeds with 200 posts.
+  await click(refreshBtn)
+  await until(() => expect(posts()).toHaveLength(200))
+
+  const body = $('.thread-body') as HTMLElement
+  const boundary = screen.getByTestId('read-boundary')
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue({
+    top: 0,
+    bottom: 600,
+    left: 0,
+    right: 390,
+    width: 390,
+    height: 600,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  })
+  vi.spyOn(boundary, 'getBoundingClientRect').mockReturnValue({
+    top: 5000,
+    bottom: 5020,
+    left: 0,
+    right: 390,
+    width: 390,
+    height: 20,
+    x: 0,
+    y: 5000,
+    toJSON: () => ({}),
+  })
+
+  // Before settleInitialView runs, observing res 200 at scrollTop=0 must NOT mark it read.
+  const res200 = $('.thread-body > .res[data-res="200"]') as HTMLElement
+  seen(res200)
+  expect(frames.size).toBe(1)
+
+  // Run the initial-view frames: boundary scrolls to bottom and tracking starts.
+  runAllFrames()
+  expect(scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end', behavior: 'instant' })
+  expect(scrollIntoView.mock.instances[0]).toBe(boundary)
+
+  // Now observing res 1 (at the settled bottom position) records read_res = 1, never 200.
+  const res1 = $('.thread-body > .res[data-res="1"]') as HTMLElement
+  seen(res1)
+  window.dispatchEvent(new Event('pagehide'))
+  await until(() => expect(saved).toEqual([1]))
+})
+
+test('0-post thread posting settles initial view instead of anchor restore', async () => {
+  const emptyFav = { ...FAV, res_count: 0, read_res: 0, status: 'dead' }
+  let count = 0
+  const saved: number[] = []
+
+  const frames = new Map<number, FrameRequestCallback>()
+  let nextFrameId = 1
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextFrameId++
+    frames.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id))
+  const runAllFrames = () => {
+    while (frames.size > 0) {
+      const jobs = [...frames.values()]
+      frames.clear()
+      for (const callback of jobs) callback(performance.now())
+    }
+  }
+
+  const scrollIntoView = vi.fn()
+  Element.prototype.scrollIntoView = scrollIntoView
+
+  const api = setup(emptyFav)
+    .on('/api/favorites', () => [{ ...emptyFav, res_count: count }])
+    .on(/\/api\/favorites\/.+\/dat$/, () => datResponse({ ...emptyFav, res_count: count }))
+    .on(/\/api\/favorites\/.+\/post$/, () => {
+      count = 200
+      return { ok: true }
+    })
+    .on(/\/api\/favorites\/.+\/reload$/, () => ({
+      res_count: count,
+      read_res: 0,
+      status: 'active',
+    }))
+    .on(/\/api\/favorites\/.+\/progress$/, ({ method, body }: Asked) => {
+      if (method === 'POST') saved.push(body.read_res)
+      return { ok: true }
+    })
+
+  open(api, THREAD_PATH)
+  await found('.thread-body')
+  await until(() => expect(api.calls(/\/dat$/, 'GET')).toHaveLength(1))
+  expect(posts()).toHaveLength(0)
+  expect(frames.size).toBe(0)
+
+  await click(screen.getByRole('button', { name: '書き込む' }))
+  const area = (await found('.post-textarea')) as HTMLTextAreaElement
+  area.value = 'テスト投稿'
+  area.dispatchEvent(new Event('input', { bubbles: true }))
+  await click($('.post-submit') as HTMLElement)
+
+  await until(() => expect(posts()).toHaveLength(200))
+  const body = $('.thread-body') as HTMLElement
+  const boundary = screen.getByTestId('read-boundary')
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue({
+    top: 0,
+    bottom: 600,
+    left: 0,
+    right: 390,
+    width: 390,
+    height: 600,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  })
+  vi.spyOn(boundary, 'getBoundingClientRect').mockReturnValue({
+    top: 5000,
+    bottom: 5020,
+    left: 0,
+    right: 390,
+    width: 390,
+    height: 20,
+    x: 0,
+    y: 5000,
+    toJSON: () => ({}),
+  })
+
+  seen($('.thread-body > .res[data-res="200"]') as HTMLElement)
+  expect(frames.size).toBe(1)
+
+  runAllFrames()
+  expect(scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end', behavior: 'instant' })
+  expect(scrollIntoView.mock.instances[0]).toBe(boundary)
+
+  seen($('.thread-body > .res[data-res="1"]') as HTMLElement)
+  window.dispatchEvent(new Event('pagehide'))
+  await until(() => expect(saved).toEqual([1]))
+})
