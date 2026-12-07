@@ -54,16 +54,20 @@ struct MockThread {
     dat_posts: i64,
     /// When true the dat endpoint returns 404 (thread gone).
     gone: bool,
+    /// Optional explicit HTTP status code for the dat endpoint (e.g. 429 to simulate failure).
+    dat_status: Option<u16>,
     /// Optional image URLs to embed in the dat body (appended to post 1).
     image_urls: Vec<String>,
 }
 
-/// Mock state: programmed threads plus per-board subject.txt request counts. The counts let
-/// tests assert that subject.txt is hit exactly once per board (not once per thread).
+/// Mock state: programmed threads plus per-board subject.txt and per-thread dat GET counts.
+/// The counts let tests assert that subject.txt is hit once per board and that dat fetches
+/// happen only when expected.
 #[derive(Default)]
 struct MockInner {
     threads: HashMap<(String, String), MockThread>,
     subject_hits: HashMap<String, u64>,
+    dat_hits: HashMap<(String, String), u64>,
     /// How many times /test/bbs.cgi has been called in the current test scenario.
     /// Used to implement the two-step confirmation flow:
     ///   call 1 → confirmation page (x-chx-error: 0000 Confirmation)
@@ -130,6 +134,8 @@ struct ThreadCtl {
     dat_posts: i64,
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    dat_status: Option<u16>,
     /// Optional image URLs to embed in the dat body for image-cache integration tests.
     #[serde(default)]
     image_urls: Vec<String>,
@@ -144,6 +150,10 @@ struct SeedCtl {
     title: String,
     res_count: i64,
     blob_posts: i64,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    rating: i64,
 }
 
 // ---- mock 5ch handlers -----------------------------------------------------
@@ -160,12 +170,26 @@ async fn mock_subject(State(mock): State<MockState>, AxPath(board): AxPath<Strin
 }
 
 async fn mock_dat(
+    method: Method,
     State(mock): State<MockState>,
     AxPath((board, file)): AxPath<(String, String)>,
 ) -> Response {
     let thread_id = file.trim_end_matches(".dat").to_string();
-    let inner = lock(&mock);
-    match inner.threads.get(&(board.clone(), thread_id.clone())) {
+    let mut inner = lock(&mock);
+    if method == Method::GET {
+        *inner
+            .dat_hits
+            .entry((board.clone(), thread_id.clone()))
+            .or_insert(0) += 1;
+    }
+    match inner.threads.get(&(board, thread_id)) {
+        Some(t) if t.dat_status.is_some() => {
+            let code = t
+                .dat_status
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (code, "mock error").into_response()
+        }
         Some(t) if !t.gone => {
             let dat_text = build_dat_text_with_images(&t.title, t.dat_posts, &t.image_urls);
             let dat_bytes = sjis(&dat_text);
@@ -294,6 +318,7 @@ async fn ctl_thread(State(mock): State<MockState>, Json(c): Json<ThreadCtl>) -> 
             res_count: c.res_count,
             dat_posts: c.dat_posts,
             gone: c.gone,
+            dat_status: c.dat_status,
             image_urls: c.image_urls,
         },
     );
@@ -311,11 +336,27 @@ async fn ctl_subject_hits(
     Json(inner.subject_hits.get(&board).copied().unwrap_or(0))
 }
 
+/// Returns how many times GET `/{board}/dat/{thread_id}.dat` was requested.
+async fn ctl_dat_hits(
+    State(mock): State<MockState>,
+    AxPath((board, thread_id)): AxPath<(String, String)>,
+) -> Json<u64> {
+    let inner = lock(&mock);
+    Json(
+        inner
+            .dat_hits
+            .get(&(board, thread_id))
+            .copied()
+            .unwrap_or(0),
+    )
+}
+
 /// Clears programmed threads and hit counters so each test starts from a clean mock.
 async fn ctl_mock_reset(State(mock): State<MockState>) -> Json<bool> {
     let mut inner = lock(&mock);
     inner.threads.clear();
     inner.subject_hits.clear();
+    inner.dat_hits.clear();
     inner.bbs_cgi_call_count = 0;
     inner.bbs_cgi_next_res = 0;
     inner.image_hits.clear();
@@ -445,18 +486,34 @@ async fn ctl_seed(
     let dat_text = build_dat_text(&title, c.blob_posts);
     // Compute the Shift-JIS byte length so the HEAD gate has an accurate baseline.
     let dat_bytes = viewer_of_5ch::db::to_i64(build_dat_sjis(&title, c.blob_posts).len());
+    let status = c.status.unwrap_or_else(|| "active".to_string());
     let conn = lock(&app.db);
     conn.execute(
         "INSERT OR REPLACE INTO favorites
-         (server, board, thread_id, board_name, title, res_count, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active')",
-        params![c.server, c.board, c.thread_id, c.board, title, c.res_count],
+         (server, board, thread_id, board_name, title, res_count, rating, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            c.server,
+            c.board,
+            c.thread_id,
+            c.board,
+            title,
+            c.res_count,
+            c.rating,
+            status
+        ],
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO dat_blobs (server, board, thread_id, raw, dat_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![c.server, c.board, c.thread_id, dat_text, dat_bytes],
     )?;
+    Ok(Json(true))
+}
+
+/// Test-only synchronous trigger for one background sync pass (`sync::run_once`).
+async fn ctl_sync_once(State(app): State<AppState>) -> Result<Json<bool>, AppError> {
+    viewer_of_5ch::sync::run_once(&app).await?;
     Ok(Json(true))
 }
 
@@ -584,6 +641,7 @@ async fn main() {
         .route("/_control/bbs-cgi", post(ctl_bbs_cgi))
         .route("/_control/bbs-cgi/status", get(ctl_bbs_cgi_status))
         .route("/_control/subject-hits/{board}", get(ctl_subject_hits))
+        .route("/_control/dat-hits/{board}/{thread_id}", get(ctl_dat_hits))
         .route("/_control/image-hits/{file}", get(ctl_image_hits))
         .route("/_control/image-size", post(ctl_image_size))
         .route("/_control/image-content-type", post(ctl_image_content_type))
@@ -631,6 +689,7 @@ async fn main() {
         .route("/_control/seed-image", post(ctl_seed_image))
         .route("/_control/reset", post(ctl_reset))
         .route("/_control/refresh-board", post(ctl_refresh_board))
+        .route("/_control/sync-once", post(ctl_sync_once))
         .with_state(app_state.clone());
     let app = control.merge(routes::build_router(app_state));
 

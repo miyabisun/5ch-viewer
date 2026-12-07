@@ -113,7 +113,7 @@ cargo test --test page
   dat への HEAD の `Content-Length` と保存済み `dat_bytes` (取得時の Shift_JIS バイト数)を
   比較し、保存サイズが正かつ一致すれば本文 GET を省略する。不一致・保存サイズ不明・
   HEAD 失敗・ヘッダー欠落時は全文 GET へ進む。subject.txt は取得せず、板先読みも起動しない。
-  スレを開くだけなら保存済み dat を表示する。
+  1 件以上の保存済み dat があるスレを開くだけなら保存済み dat を表示する（0 件かつ非 dead の未取得スレは開封時に reload で初回取得する）。
 - **板同期**: `src/sync.rs` が `refresh_board_with_subject` を呼び、板ごとに subject.txt を
   1 回取得する。非 archived・非 dead のお気に入りについて、subject の件数が
   **保存 blob の実レス数**を超える場合に dat を全文取得する。subject にスレがなければ

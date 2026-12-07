@@ -54,7 +54,12 @@ struct Watch {
     status: String,
 }
 
-async fn run_once(state: &AppState) -> Result<(), AppError> {
+/// Executes one background monitoring pass across all watched boards.
+///
+/// # Errors
+///
+/// Returns a database error when reading the watched favorites list fails.
+pub async fn run_once(state: &AppState) -> Result<(), AppError> {
     let watches: Vec<Watch> = {
         let conn = lock(&state.db);
         let mut stmt = conn.prepare(WATCH_QUERY)?;
@@ -97,10 +102,13 @@ async fn run_once(state: &AppState) -> Result<(), AppError> {
         for w in &threads {
             // dead rows are read-only: search for the next thread but never write back
             // to the dead row (touching updated_at would extend the 7-day window forever).
-            if w.status == "dead" {
-                try_add_next_thread(state, &server, &board, w, &entries);
+            let added = if w.status == "dead" {
+                try_add_next_thread(state, &server, &board, w, &entries)
             } else {
-                process_thread(state, &server, &board, w, &entries);
+                process_thread(state, &server, &board, w, &entries)
+            };
+            if let Some(next_thread_id) = added {
+                refresh::refresh_thread(state, &server, &board, &next_thread_id).await;
             }
         }
     }
@@ -113,7 +121,7 @@ fn process_thread(
     board: &str,
     w: &Watch,
     entries: &[SubjectEntry],
-) {
+) -> Option<String> {
     let found = entries.iter().find(|e| e.thread_id == w.thread_id);
 
     // Decide whether we entered the danger zone (start next-thread search). If absent from
@@ -144,19 +152,20 @@ fn process_thread(
     };
 
     if !in_danger {
-        return;
+        return None;
     }
 
     // In the danger zone: look for the next thread in subject.
-    try_add_next_thread(state, server, board, w, entries);
+    try_add_next_thread(state, server, board, w, entries)
 }
 
 /// Finds and (if new) registers the next thread for `w` from the already-fetched subject
 /// entries. Shared by `process_thread` (active/warned) and the dead read-only path in `run_once`.
-/// Does a pure string match — no additional 5ch HTTP requests. None = next thread not yet
-/// posted; skip. Only writes the newly-inserted next-thread row; never mutates the `w` row
-/// (so the dead path stays read-only and never touches `updated_at`, keeping the 7-day window
-/// bounded per the 5ch access policy).
+/// Does a pure string match — no additional 5ch HTTP requests. Returns `Some(thread_id)` only
+/// when a new row was inserted (so `run_once` can immediately fetch its initial dat), and `None`
+/// when no successor exists or it was already registered. Only writes the newly-inserted
+/// next-thread row; never mutates the `w` row (so the dead path stays read-only and never
+/// touches `updated_at`, keeping the 7-day window bounded per the 5ch access policy).
 ///
 /// The search title prefers the DB-stored title, falling back to what subject.txt reports
 /// for this thread (if still listed).
@@ -166,7 +175,7 @@ fn try_add_next_thread(
     board: &str,
     w: &Watch,
     entries: &[SubjectEntry],
-) {
+) -> Option<String> {
     let title = if w.title.is_empty() {
         entries
             .iter()
@@ -177,46 +186,52 @@ fn try_add_next_thread(
         w.title.clone()
     };
     if title.is_empty() {
-        return;
+        return None;
     }
 
-    if let Some(next) = find_next_thread(&title, entries) {
-        let conn = lock(&state.db);
-        let board_name: String = conn
-            .query_row(
-                "SELECT board_name FROM favorites WHERE server=?1 AND board=?2 AND thread_id=?3",
-                rusqlite::params![server, board, w.thread_id],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| board.to_string());
-        // INSERT OR IGNORE prevents duplicates structurally; the affected-row count tells us
-        // whether this was a new registration (rating inherited from the current thread,
-        // viewer-specific) or an already-registered next thread (skipped, no log noise).
-        // res_count is intentionally omitted (schema DEFAULT 0): the next thread enters with
-        // res_count=0 and only gains a real count once the poll downloads its dat and
-        // persist_fetch writes the blob count. Seeding subject's count here would violate the
-        // "res_count == blob post count" invariant.
-        match conn.execute(
-            "INSERT OR IGNORE INTO favorites
-             (server, board, thread_id, board_name, title, rating)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                server,
-                board,
-                next.thread_id,
-                board_name,
-                next.title,
-                w.rating
-            ],
-        ) {
-            Err(err) => {
-                tracing::error!(
-                    "[sync] auto-add next {server}/{board}/{}: {err}",
-                    next.thread_id
-                );
-            }
-            Ok(0) => tracing::debug!("[sync] next thread already registered: {}", next.title),
-            Ok(_) => tracing::info!("[sync] next thread added: {} -> {}", title, next.title),
+    let next = find_next_thread(&title, entries)?;
+    let conn = lock(&state.db);
+    let board_name: String = conn
+        .query_row(
+            "SELECT board_name FROM favorites WHERE server=?1 AND board=?2 AND thread_id=?3",
+            rusqlite::params![server, board, w.thread_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| board.to_string());
+    // INSERT OR IGNORE prevents duplicates structurally; the affected-row count tells us
+    // whether this was a new registration (rating inherited from the current thread,
+    // viewer-specific) or an already-registered next thread (skipped, no log noise).
+    // res_count is intentionally omitted (schema DEFAULT 0): the next thread enters with
+    // res_count=0 and only gains a real count once persist_fetch writes the blob count
+    // after the initial dat fetch. Seeding subject's count here would violate the
+    // "res_count == blob post count" invariant.
+    match conn.execute(
+        "INSERT OR IGNORE INTO favorites
+         (server, board, thread_id, board_name, title, rating)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            server,
+            board,
+            next.thread_id,
+            board_name,
+            next.title,
+            w.rating
+        ],
+    ) {
+        Err(err) => {
+            tracing::error!(
+                "[sync] auto-add next {server}/{board}/{}: {err}",
+                next.thread_id
+            );
+            None
+        }
+        Ok(0) => {
+            tracing::debug!("[sync] next thread already registered: {}", next.title);
+            None
+        }
+        Ok(_) => {
+            tracing::info!("[sync] next thread added: {} -> {}", title, next.title);
+            Some(next.thread_id.clone())
         }
     }
 }
@@ -418,7 +433,12 @@ mod tests {
             subject_entry("1000000002", "ブルアカ Part5863", 777),
         ];
 
-        super::process_thread(&state, "egg", "applism", &w, &entries);
+        let added = super::process_thread(&state, "egg", "applism", &w, &entries);
+        assert_eq!(
+            added.as_deref(),
+            Some("1000000002"),
+            "newly inserted next thread must be returned for immediate initial dat fetch"
+        );
 
         let conn = state.db.lock().unwrap();
         let res_count: i64 = conn
@@ -558,7 +578,11 @@ mod tests {
             subject_entry("1000000002", "ブルアカ Part5863", 10),
         ];
 
-        super::process_thread(&state, "egg", "applism", &w, &entries);
+        let added = super::process_thread(&state, "egg", "applism", &w, &entries);
+        assert_eq!(
+            added, None,
+            "already-registered next thread must return None so it is not re-fetched"
+        );
 
         let conn = state.db.lock().unwrap();
         let count_after: i64 = conn
@@ -662,7 +686,12 @@ mod tests {
             subject_entry("1000000002", "ブルアカ Part5863", 7),
         ];
 
-        super::try_add_next_thread(&state, "egg", "applism", &w, &entries);
+        let added = super::try_add_next_thread(&state, "egg", "applism", &w, &entries);
+        assert_eq!(
+            added.as_deref(),
+            Some("1000000002"),
+            "dead-row auto-add must return the newly inserted next thread_id"
+        );
 
         let conn = state.db.lock().unwrap();
         // Next thread registered with inherited rating.
@@ -716,7 +745,11 @@ mod tests {
             subject_entry("1000000002", "ブルアカ Part5863", 10),
         ];
 
-        super::try_add_next_thread(&state, "egg", "applism", &w, &entries);
+        let added = super::try_add_next_thread(&state, "egg", "applism", &w, &entries);
+        assert_eq!(
+            added, None,
+            "already-registered next thread must return None on dead-row search"
+        );
 
         let conn = state.db.lock().unwrap();
         let count: i64 = conn

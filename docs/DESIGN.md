@@ -110,9 +110,10 @@ hue remains only as a secondary cue. The Sumi side keeps the vivid hues.
   post count), never subject.txt alone, and the user's own posts never
   count as unread — a visible count is a promise
   that tapping the row shows those posts instantly, with zero fetch.
-  Rows whose dat has not yet been fetched (e.g. a freshly registered
-  next thread) render no badge until the background sync (or a manual
-  reload inside the opened thread) lands the dat.
+  Newly registered threads fetch their initial dat immediately on
+  registration; if that initial fetch temporarily fails, the row renders
+  no badge until the dat lands (on thread open, manual reload, or
+  background sync).
 - **ID heat id-l2..l5 (blue → purple → magenta → deep red):** ID badge
   color by post count of the same ID in a thread; l5 additionally bold.
   A single-occurrence ID (level 1) renders muted with no color. On Washi
@@ -248,19 +249,23 @@ Domain components on top of the Sumi recipes:
   opacity, no extra spinner required). The write action (pencil) sits
   at the left edge; the submit button inside the post modal is the
   screen's single primary (accent) button.
-- **Zero-fetch entry (ChMate model):** entering a screen — the favorites
-  list on mount **or** a thread — paints from SQLite immediately, with
-  **zero fetch to 5ch**: no mount-time auto-refresh, no entry-time
-  reload, no background warm-up, and therefore **no loading chrome on
-  entry** (no spinner, no skeleton: the spinner recipe is reserved for
-  real waits, and entry has none by design). Fetching new posts happens
-  in exactly one UI place — the thread footer's refresh button (plus
-  the automatic reload right after posting); the server-side background
-  sync also fetches, but it is invisible to the UI and never adds
-  chrome. The refresh-error notice (non-blocking danger text under the
-  sticky title, saved posts still shown below) can therefore appear only
-  after a failed manual refresh in the thread view — never on entry,
-  and never on the favorites list (which has no fetch to fail).
+- **Zero-fetch entry (ChMate model):** entering the favorites list on
+  mount, or opening any thread that already has saved posts (≥ 1),
+  paints from SQLite immediately with **zero fetch to 5ch**: no
+  mount-time auto-refresh, no entry-time reload on cached threads, no
+  background warm-up, and no loading chrome on entry (no spinner, no
+  skeleton). The single entry-time exception is an unfetched thread
+  (0 saved posts and `status !== 'dead'`, e.g. when the registration-time
+  initial fetch failed): opening it immediately runs `reload` → `getDat`
+  once (disabling the footer refresh button while in flight) and
+  updates the list so the user is not left on an empty screen. Dead
+  threads with 0 posts never auto-reload. Otherwise, fetching new posts
+  happens via the thread footer's refresh button (plus the automatic
+  reload right after posting) and the invisible server-side background
+  sync. The refresh-error notice (non-blocking danger text under the
+  sticky title, saved posts still shown below when present) appears
+  after a failed manual refresh or failed initial fetch in the thread
+  view — never on the favorites list (which has no fetch to fail).
   Image-only Back/Forward does not re-enter or reload the thread: it
   neither requests the stored dat again nor contacts 5ch.
 - **Pull-to-refresh:** there is **no custom pull gesture anywhere** —
@@ -288,9 +293,10 @@ Domain components on top of the Sumi recipes:
 - Don't reintroduce custom pull-to-refresh UI or `overscroll-behavior`
   containment — native browser pull-to-refresh is the spec.
 - Don't put any network wait between entry (favorites list mount or
-  thread open) and first paint, and don't add loading chrome
-  (spinner/skeleton) to entry — entry renders saved SQLite data
-  instantly; the only refresh affordance is the thread footer's button.
+  opening a thread with saved posts) and first paint, and don't add
+  loading chrome (spinner/skeleton) to entry — cached threads render
+  saved SQLite data instantly; entry-time reload is strictly limited to
+  unfetched (0-post, non-dead) threads.
 - Don't reintroduce a manual bulk-refresh UI (footer, button, or gesture)
   on the favorites list — list freshness is the background sync's job;
   a manual path only adds 5ch load and violates the display-only list.

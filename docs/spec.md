@@ -123,9 +123,9 @@ novel-server を踏襲し、**1 つの Rust バイナリ**でフロント配信�
 ### 6.2 アクセスのトリガー
 | トリガー | 問い合わせ |
 | --- | --- |
-| スレを開く | 保存済み dat を表示（5ch アクセスなし） |
+| スレを開く | 保存済み dat を表示（1 件以上なら 5ch アクセスなし。0 件かつ非 dead の未取得スレは即座に reload で初回取得） |
 | スレ内の更新ボタン / 投稿成功後 | dat の HEAD サイズ比較、一致しなければ全文 GET（6.3） |
-| お気に入り登録 | 板の SETTING.TXT を 1 回（board_name 取得） |
+| お気に入り登録 / 次スレ登録（手動・自動） | 板の SETTING.TXT を 1 回（お気に入り登録時のみ）+ 初回 dat を全文 GET |
 | スレタイ検索 | ff5ch.syoboi.jp をラップ（第三者） |
 | バックグラウンド監視 | 板ごとに subject.txt を 1 回 + 件数比較で必要な dat を全文 GET（8.3） |
 
@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS dat_blobs (
   （`Part2 < Part10`）は `Intl.Collator('ja',{numeric:true})` を使う（自前実装不要）。
 - 一覧レイアウト（ChMate 準拠）: 星をグループ見出し、1 行目スレタイ、2 行目
   `board_name + 総レス数`、未読数は `[6]` ラベルを右寄せ（既読時は非表示）。
-- スレを開くと dat_blobs を UTF-8 デコードして表示。本文は **サーバーで HTML
+- スレを開くと dat_blobs を UTF-8 デコードして表示。保存済みレスが 0 件かつ非 dead の未取得スレを開いた場合は、即座に 6.3 の reload を実行して初回取得し、一覧も更新する。本文は **サーバーで HTML
   サニタイズ**（ammonia、許可 `a`/`br`）。アンカー `>>123` はクリックでモーダル表示
   （ツリー化の口あり）。
 - レスは **最新→最古** の順に表示する。初回は最新レスから前回既読レスまでを優先して
@@ -243,6 +243,9 @@ CREATE TABLE IF NOT EXISTS dat_blobs (
   抽出（5ch-spec 参照、`parse_thread_url` 再利用）。
 - **(B) URL 直接登録**（ChMate 移行用）: スレ URL を貼り付け、`parse_thread_url` で
   分解。登録時に SETTING.TXT で board_name を取得。
+- いずれの経路でも、新規登録直後（および既存行でも保存済み dat blob が 0 件のとき）に
+  `refresh::refresh_thread` で初回 dat を即座に取得・保存する（空タイトル登録時は dat から
+  タイトルも反映）。初回取得が一時失敗しても登録自体は成立させ、ログへ記録する。
 
 ### 8.3 スレッド監視・次スレ自動取得（sentinel 移植）
 バックグラウンドで `tokio::time::interval`（180 秒）により、板更新経路
@@ -251,14 +254,14 @@ CREATE TABLE IF NOT EXISTS dat_blobs (
 2. 非 archived・非 dead のスレを対象に、subject 件数 > 保存 blob 件数なら dat を全文取得し、blob を置換。
    subject にスレがない場合も dat を取得する。subject 自体の取得失敗時はその板の更新を中止。
 3. `persist_fetch` が blob の実レス数から res_count/status/title を更新（唯一の書き手）。
-4. warned/dead で subject から次スレを検出し、見つかれば rating 継承で自動追加。
+4. warned/dead で subject から次スレを検出し、見つかれば rating 継承で自動追加し、初回 dat を即座に取得する。
 
 **不変条件**: `favorites.res_count` は保存済み dat（blob）の実レス数のみを反映する。
 subject.txt の数字だけで res_count を動かすことはない（`persist_fetch` が唯一の書き手）。
 これにより「res_count と blob の乖離」（過去の stuck-at-111 系バグ）が設計上発生しない。
 subject 由来の res_count は needs_fetch ゲート・warned/dead 判定・次スレ探索の参照専用。
-次スレ・find-next で新規登録するスレの res_count は初期値 0（DEFAULT）で入り、巡回が dat を
-落とした時に blob 件数へ更新される。
+通常登録・手動 `find-next`・次スレ自動追加で新規登録するスレの res_count は初期値 0（DEFAULT）で入り、
+直後の初回 dat 取得（失敗時は開封時 reload や後続の巡回）で `persist_fetch` が blob 件数へ更新する。
 
 dead 化したスレも「次スレ探索のみ」を最終更新から 7 日間だけ継続する（dead 化の tick
 より後に次スレが立つ取りこぼしレース対策）。この探索は read-only で dead 行の
@@ -266,7 +269,7 @@ res_count/status/updated_at を書き換えない（updated_at を触ると 7 �
 次スレが登録されれば新スレ（active）が板を監視対象に保ち、dead 元スレは 7 日で自然に脱落、
 アーカイブ（archived=1）でも対象外になる。
 
-手動救済として `POST …/{…}/find-next` を用意（ユーザー操作起点、subject 1 回取得）。
+手動救済として `POST …/{…}/find-next` を用意（ユーザー操作起点、subject 1 回取得＋新規登録・未取得時は初回 dat 取得）。
 dead/archived でも呼べる。
 
 巡回間隔 180 秒: dat 本体まで落とすため 1 tick のコストは上がるが、一覧マウント時の
@@ -293,13 +296,13 @@ dead/archived でも呼べる。
 | メソッド | パス | 用途 |
 | --- | --- | --- |
 | GET | `/api/favorites` | お気に入り一覧（順不同。並べ替えはフロント） |
-| POST | `/api/favorites` | 追加（URL 直接 or server/board/thread_id） |
+| POST | `/api/favorites` | 追加（URL 直接 or server/board/thread_id。登録直後に初回 dat を取得） |
 | DELETE | `/api/favorites/{server}/{board}/{thread_id}` | 削除 |
 | GET | `…/{…}/dat` | 保存済み dat（サニタイズ済みレス配列） |
 | GET | `…/{…}/reload` | HEAD サイズ比較で必要なら dat 全文取得 |
 | PATCH | `…/{…}/progress` | 既読位置 `read_res` 更新 |
 | PATCH | `…/{…}/rating` | 星評価更新 |
-| POST | `…/{…}/find-next` | 次スレを手動検索（subject 1 回取得、見つかれば rating 継承で登録） |
+| POST | `…/{…}/find-next` | 次スレを手動検索（subject 1 回取得、見つかれば rating 継承で登録し初回 dat を取得） |
 | GET | `/api/search?q={keyword}` | スレタイ検索（ff5ch.syoboi.jp ラップ） |
 
 ## 11. 非機能要件

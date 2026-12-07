@@ -1,6 +1,7 @@
 <script>
   import { onDestroy, tick, untrack } from 'svelte'
   import { api, beaconProgress } from './api.js'
+  import { needsInitialFetch } from './initial-fetch.js'
   import { buildTimeline, pickAnchor } from './read-progress.js'
   import { formatName } from './name.js'
   import { stripId, buildIdStats } from './id.js'
@@ -49,11 +50,11 @@
   let olderQueue = []
   let olderIdleHandle = null
   const OLDER_BATCH_SIZE = 50
-  // Surfaced when a manual refresh (footer button or post-write reload) fails.
-  // The stored dat is still shown below, so this is a non-blocking notice rather
-  // than a hard error. Entry never reloads, so it cannot set this on open.
+  // Surfaced when a refresh (initial fetch on an empty thread, footer button, or
+  // post-write reload) fails. Any stored posts stay visible below, so this is a
+  // non-blocking notice rather than a hard error.
   let refreshError = $state(null)
-  // true while a manual refresh triggered by the footer button is in flight.
+  // true while a refresh (initial fetch or footer button) is in flight.
   // Used to prevent double-firing and to disable the button.
   let refreshing = $state(false)
   // Reading rules: read-progress.js (docs/spec.md §8.1).
@@ -185,16 +186,61 @@
   let postError = $state(null)
   let postSubmitting = $state(false)
 
-  // Entry: render the stored dat only (GET dat, no 5ch access — ChMate model; the
-  // background crawl keeps the stored dat fresh). The server's read position at
-  // this moment becomes the fixed baseline of the previous-read marker.
-  async function openStoredDat() {
-    const nextData = await api.getDat(fav.server, fav.board, fav.thread_id)
-    if (destroyed) return
+  async function runReload() {
+    try {
+      await api.reload(fav.server, fav.board, fav.thread_id)
+      refreshError = null
+    } catch (e) {
+      // Refresh is best-effort for display (any stored dat is still shown below),
+      // but the failure must not be silently swallowed: surface it to the user and
+      // the console so a failed fetch is diagnosable.
+      refreshError = e.message
+      console.error('[reload]', e)
+    }
+  }
+
+  function syncReadState(nextData) {
     savedRead = nextData.read_res
     readBaseline = Math.max(readBaseline, nextData.read_res)
     if (nextData.read_res > maxRead) maxRead = nextData.read_res
+  }
+
+  // Entry: render stored dat with zero 5ch access when at least one post is saved
+  // (ChMate model). Only unfetched non-dead threads (0 stored posts) immediately
+  // run reload -> getDat once so a newly registered thread is readable right away.
+  async function openStoredDat() {
+    const nextData = await api.getDat(fav.server, fav.board, fav.thread_id)
+    if (destroyed) return
+    syncReadState(nextData)
+    if (needsInitialFetch(nextData)) {
+      await fetchInitialDat(nextData)
+      return
+    }
     applyTimeline(nextData)
+  }
+
+  // Initial fetch for an unfetched (0-post, non-dead) thread on entry. Keeps `data`
+  // unset until reload completes so the initial scroll restore runs on the fetched
+  // timeline, and notifies the list via `onupdate`.
+  async function fetchInitialDat(initialData) {
+    if (refreshing) return
+    refreshing = true
+    try {
+      await runReload()
+      if (destroyed) return
+      let nextData = initialData
+      try {
+        nextData = await api.getDat(fav.server, fav.board, fav.thread_id)
+      } catch (e) {
+        console.error('[getDat]', e)
+      }
+      if (destroyed) return
+      syncReadState(nextData)
+      applyTimeline(nextData)
+      onupdate()
+    } finally {
+      refreshing = false
+    }
   }
 
   // Reload from 5ch (GET reload: HEAD-gated dat fetch), then add the new posts on
@@ -202,16 +248,8 @@
   // the screen, the read position nor the baseline: posts already rendered stay,
   // and the post at the top of the screen is held in place.
   async function reloadAndFetch() {
-    try {
-      await api.reload(fav.server, fav.board, fav.thread_id)
-      refreshError = null
-    } catch (e) {
-      // Refresh is best-effort for display (the stored dat is still shown below),
-      // but the failure must not be silently swallowed: surface it to the user and
-      // the console so a "stuck on old posts" situation is diagnosable.
-      refreshError = e.message
-      console.error('[reload]', e)
-    }
+    await runReload()
+    if (destroyed) return
     const nextData = await api.getDat(fav.server, fav.board, fav.thread_id)
     if (destroyed) return
     const anchor = captureAnchor()
@@ -283,9 +321,8 @@
     }
   }
 
-  // Entry (ChMate model): render the stored dat immediately with no 5ch access.
-  // The restore effect runs after this single fetch. Updates are delegated to the
-  // list bulk-refresh and the footer refresh button, never to entry.
+  // Entry: render stored dat immediately when posts exist, or fetch once on entry
+  // if the thread is unfetched (0 posts, non-dead).
   $effect(() => {
     openStoredDat()
   })
@@ -1335,7 +1372,9 @@
 
   {#if refreshError}
     <p class="refresh-error error" data-testid="refresh-error" role="alert">
-      更新に失敗しました（表示は前回取得分です）: {refreshError}
+      {visibleRes.length > 0
+        ? `更新に失敗しました（表示は前回取得分です）: ${refreshError}`
+        : `取得に失敗しました: ${refreshError}`}
     </p>
   {/if}
 
@@ -1375,7 +1414,7 @@
           </div>
         {/if}
       {/each}
-      {#if olderComplete && readBoundaryNum !== visibleRes[visibleRes.length - 1]?.num}
+      {#if visibleRes.length > 0 && olderComplete && readBoundaryNum !== visibleRes[visibleRes.length - 1]?.num}
         <div class="read-bar" data-testid="thread-start" aria-hidden="true">
           <span class="read-bar-label">はじまり</span>
         </div>

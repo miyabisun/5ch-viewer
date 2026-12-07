@@ -64,6 +64,19 @@ async fn subject_hits(app: &Itest, board: &str) -> Value {
         .await
 }
 
+async fn dat_hits(app: &Itest, board: &str, thread_id: &str) -> Value {
+    app.get(&format!(
+        "{}/_control/dat-hits/{board}/{thread_id}",
+        app.mock
+    ))
+    .await
+}
+
+async fn sync_once(app: &Itest) {
+    app.post(&format!("{}/_control/sync-once", app.app), Value::Null)
+        .await;
+}
+
 /// Asks `check` every 100ms until it is true; false after `timeout`.
 async fn poll<F, Fut>(timeout: Duration, mut check: F) -> bool
 where
@@ -249,13 +262,199 @@ async fn find_next_registers_the_successor_thread_and_returns_found_true() {
     assert_eq!(found["thread_id"], json!(NEXT.thread_id), "{found}");
     assert_eq!(found["title"], json!(NEXT.title), "{found}");
 
-    // The successor is now a real favorite row.
+    // The successor is now a real favorite row whose dat was immediately fetched;
+    // res_count reflects the blob's real post count (1), never subject's count (5).
     let listed = favorites(&app).await;
     let next = listed
         .iter()
         .find(|f| f["thread_id"] == json!(NEXT.thread_id))
         .expect("the successor is listed");
     assert_eq!(next["title"], json!(NEXT.title));
+    assert_eq!(next["res_count"], json!(1));
+    assert_eq!(stored_posts(&app, &NEXT).await, 1);
+}
+
+#[tokio::test]
+async fn find_next_succeeds_even_when_initial_dat_fetch_fails() {
+    let app = Itest::start();
+    seed(&app, &SRC, 1002, 1).await;
+    program(&app, &NEXT, 5, 3, json!({"dat_status": 429})).await;
+
+    let found = app.post(&SRC.api(&app, "/find-next"), Value::Null).await;
+    assert_eq!(found["found"], json!(true), "{found}");
+
+    let listed = favorites(&app).await;
+    let next = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(NEXT.thread_id))
+        .expect("the successor is listed even when initial dat fetch fails");
+    assert_eq!(next["res_count"], json!(0));
+    assert_eq!(stored_posts(&app, &NEXT).await, 0);
+}
+
+// ---- eager initial dat fetch on registration and sync auto-add ----
+
+const NEW_THREAD: Favorite = Favorite {
+    server: "egg",
+    board: "applism",
+    thread_id: "1771127201",
+    title: "URL登録テストスレ",
+};
+
+#[tokio::test]
+async fn add_by_url_immediately_fetches_dat_and_populates_title_and_res_count() {
+    let app = Itest::start();
+    program(&app, &NEW_THREAD, 5, 5, json!({})).await;
+
+    let added = app
+        .post(
+            &format!("{}/api/favorites", app.app),
+            json!({"url": "https://egg.5ch.io/test/read.cgi/applism/1771127201/"}),
+        )
+        .await;
+    assert_eq!(added["ok"], json!(true), "{added}");
+
+    let listed = favorites(&app).await;
+    let row = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(NEW_THREAD.thread_id))
+        .expect("newly added favorite is listed");
+    assert_eq!(row["title"], json!(NEW_THREAD.title));
+    assert_eq!(row["res_count"], json!(5));
+    assert_eq!(stored_posts(&app, &NEW_THREAD).await, 5);
+    assert_eq!(
+        dat_hits(&app, NEW_THREAD.board, NEW_THREAD.thread_id).await,
+        json!(1)
+    );
+}
+
+#[tokio::test]
+async fn add_from_search_immediately_fetches_dat_and_preserves_title() {
+    let app = Itest::start();
+    program(&app, &NEW_THREAD, 4, 4, json!({})).await;
+
+    let added = app
+        .post(
+            &format!("{}/api/favorites", app.app),
+            json!({
+                "server": NEW_THREAD.server,
+                "board": NEW_THREAD.board,
+                "thread_id": NEW_THREAD.thread_id,
+                "title": "検索結果タイトル",
+            }),
+        )
+        .await;
+    assert_eq!(added["ok"], json!(true), "{added}");
+
+    let listed = favorites(&app).await;
+    let row = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(NEW_THREAD.thread_id))
+        .expect("search-added favorite is listed");
+    assert_eq!(row["title"], json!("検索結果タイトル"));
+    assert_eq!(row["res_count"], json!(4));
+    assert_eq!(stored_posts(&app, &NEW_THREAD).await, 4);
+}
+
+#[tokio::test]
+async fn add_succeeds_when_dat_fetch_fails_and_retries_only_while_blob_is_empty() {
+    let app = Itest::start();
+    program(&app, &NEW_THREAD, 3, 3, json!({"dat_status": 429})).await;
+
+    let body = json!({"url": "https://egg.5ch.io/test/read.cgi/applism/1771127201/"});
+    let added = app
+        .post(&format!("{}/api/favorites", app.app), body.clone())
+        .await;
+    assert_eq!(added["ok"], json!(true), "{added}");
+    assert_eq!(stored_posts(&app, &NEW_THREAD).await, 0);
+    assert_eq!(
+        dat_hits(&app, NEW_THREAD.board, NEW_THREAD.thread_id).await,
+        json!(1)
+    );
+
+    // Once upstream recovers, re-posting an existing favorite with 0 stored posts fetches the dat.
+    program(&app, &NEW_THREAD, 3, 3, json!({})).await;
+    let retry = app
+        .post(&format!("{}/api/favorites", app.app), body.clone())
+        .await;
+    assert_eq!(retry["ok"], json!(true), "{retry}");
+    assert_eq!(stored_posts(&app, &NEW_THREAD).await, 3);
+    assert_eq!(
+        dat_hits(&app, NEW_THREAD.board, NEW_THREAD.thread_id).await,
+        json!(2)
+    );
+
+    // Re-posting again after posts are stored must not re-fetch the dat.
+    let duplicate = app.post(&format!("{}/api/favorites", app.app), body).await;
+    assert_eq!(duplicate["ok"], json!(true), "{duplicate}");
+    assert_eq!(
+        dat_hits(&app, NEW_THREAD.board, NEW_THREAD.thread_id).await,
+        json!(2)
+    );
+}
+
+#[tokio::test]
+async fn sync_once_auto_adds_next_thread_from_warned_and_immediately_fetches_dat() {
+    let app = Itest::start();
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": SRC.server,
+            "board": SRC.board,
+            "thread_id": SRC.thread_id,
+            "title": SRC.title,
+            "res_count": 990,
+            "blob_posts": 990,
+            "rating": 4,
+            "status": "warned",
+        }),
+    )
+    .await;
+    program(&app, &SRC, 990, 990, json!({})).await;
+    // Subject reports 10, while dat holds 4: res_count must reflect the blob (4), not subject (10).
+    program(&app, &NEXT, 10, 4, json!({})).await;
+
+    sync_once(&app).await;
+
+    let listed = favorites(&app).await;
+    let next = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(NEXT.thread_id))
+        .expect("sync must auto-add the successor");
+    assert_eq!(next["rating"], json!(4));
+    assert_eq!(next["res_count"], json!(4));
+    assert_eq!(stored_posts(&app, &NEXT).await, 4);
+}
+
+#[tokio::test]
+async fn sync_once_auto_adds_next_thread_from_dead_and_immediately_fetches_dat() {
+    let app = Itest::start();
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": SRC.server,
+            "board": SRC.board,
+            "thread_id": SRC.thread_id,
+            "title": SRC.title,
+            "res_count": 1002,
+            "blob_posts": 1002,
+            "rating": 3,
+            "status": "dead",
+        }),
+    )
+    .await;
+    program(&app, &NEXT, 7, 2, json!({})).await;
+
+    sync_once(&app).await;
+
+    let listed = favorites(&app).await;
+    let next = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(NEXT.thread_id))
+        .expect("dead-row sync must auto-add the successor");
+    assert_eq!(next["rating"], json!(3));
+    assert_eq!(next["res_count"], json!(2));
+    assert_eq!(stored_posts(&app, &NEXT).await, 2);
 }
 
 #[tokio::test]

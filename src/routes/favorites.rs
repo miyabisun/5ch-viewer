@@ -106,7 +106,9 @@ async fn list_archives(State(state): State<AppState>) -> Result<Json<Vec<Favorit
     Ok(Json(list_favorites(&conn, 1)?))
 }
 
-/// Add. Accepts a direct url or `server/board/thread_id`, and fetches `board_name` from SETTING.TXT.
+/// Add. Accepts a direct url or `server/board/thread_id`, fetches `board_name` from
+/// SETTING.TXT, and immediately fetches the initial dat when newly registered or when
+/// the stored dat blob still has 0 posts.
 async fn add(
     State(state): State<AppState>,
     Json(req): Json<AddRequest>,
@@ -115,17 +117,36 @@ async fn add(
     let board_name =
         http::fetch_board_name(&state.http, &state.config.fivech_base_url, &server, &board).await;
     let title = req.title.unwrap_or_default();
-    {
+    let needs_fetch = {
         let conn = lock(&state.db);
-        conn.execute(
-            "INSERT OR IGNORE INTO favorites (server, board, thread_id, board_name, title)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![server, board, thread_id, board_name, title],
-        )?;
+        insert_favorite_needs_fetch(&conn, &server, &board, &thread_id, &board_name, &title)?
+    };
+    if needs_fetch {
+        // Best-effort initial fetch: temporary failures are logged inside refresh_thread
+        // while keeping the registration itself successful.
+        refresh::refresh_thread(&state, &server, &board, &thread_id).await;
     }
     Ok(Json(json!({
         "ok": true, "server": server, "board": board, "thread_id": thread_id,
     })))
+}
+
+/// Inserts a favorite row (ignoring duplicates) and returns whether an initial dat fetch
+/// should run: true when the row is newly inserted or an existing row holds 0 dat posts.
+fn insert_favorite_needs_fetch(
+    conn: &rusqlite::Connection,
+    server: &str,
+    board: &str,
+    thread_id: &str,
+    board_name: &str,
+    title: &str,
+) -> Result<bool, AppError> {
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO favorites (server, board, thread_id, board_name, title)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![server, board, thread_id, board_name, title],
+    )?;
+    Ok(inserted > 0 || refresh::count_blob_posts(conn, server, board, thread_id)? == 0)
 }
 
 fn resolve_ref(req: &AddRequest) -> Result<(String, String, String), AppError> {
@@ -470,13 +491,11 @@ async fn post_message(
 
 /// Manual "find next thread" rescue: fetches the board's subject.txt once and, if the next
 /// thread (Part number +1) is present, registers it (INSERT OR IGNORE) inheriting the source
-/// thread's rating and `board_name`. This is the user-initiated counterpart to the background
-/// sync auto-add; it exists because a thread can go dead before its successor is posted, after
-/// which background polling stops. dead/archived source threads are eligible (that is the
-/// whole point of the rescue), so status/archived are not filtered here.
-///
-/// 5ch access: user-initiated, one subject.txt fetch per action (dat body is never fetched) —
-/// within the access-reduction policy.
+/// thread's rating and `board_name`, then immediately fetches its initial dat when newly
+/// registered (or when its stored blob still holds 0 posts). This is the user-initiated
+/// counterpart to the background sync auto-add; it exists because a thread can go dead before
+/// its successor is posted, after which background polling stops. dead/archived source threads
+/// are eligible (that is the whole point of the rescue), so status/archived are not filtered here.
 async fn find_next(
     State(state): State<AppState>,
     Path((server, board, thread_id)): ThreadPath,
@@ -499,7 +518,7 @@ async fn find_next(
     let entries =
         http::fetch_subject(&state.http, &state.config.fivech_base_url, &server, &board).await?;
 
-    let next = {
+    let (next, needs_fetch) = {
         let conn = lock(&state.db);
         match register_next_thread(
             &conn,
@@ -510,10 +529,18 @@ async fn find_next(
             &title,
             &entries,
         )? {
-            Some(n) => n,
+            Some((n, inserted)) => {
+                let needs = inserted
+                    || refresh::count_blob_posts(&conn, &server, &board, &n.thread_id)? == 0;
+                (n, needs)
+            }
             None => return Ok(Json(json!({ "found": false }))),
         }
     };
+
+    if needs_fetch {
+        refresh::refresh_thread(&state, &server, &board, &next.thread_id).await;
+    }
 
     Ok(Json(json!({
         "found": true,
@@ -526,11 +553,11 @@ async fn find_next(
 
 /// Registers the successor of `source_title` (Part number +1) if it is present in `entries`,
 /// inheriting `rating` and `board_name` (INSERT OR IGNORE — no duplicates). Returns the matched
-/// next thread, or None when the successor is not yet posted.
+/// next thread and whether it was newly inserted, or None when the successor is not yet posted.
 ///
 /// `res_count` is intentionally omitted from the INSERT (schema DEFAULT 0): `favorites.res_count`
 /// only ever reflects the stored blob's real post count, so the next thread enters at 0 and
-/// gains a real count once the poll downloads its dat and `persist_fetch` writes the blob count.
+/// gains a real count once `persist_fetch` writes the blob count after the dat fetch.
 /// Seeding subject's count here would violate that invariant.
 fn register_next_thread(
     conn: &rusqlite::Connection,
@@ -540,12 +567,12 @@ fn register_next_thread(
     rating: i64,
     source_title: &str,
     entries: &[SubjectEntry],
-) -> Result<Option<SubjectEntry>, AppError> {
+) -> Result<Option<(SubjectEntry, bool)>, AppError> {
     let next = match find_next_thread(source_title, entries) {
         Some(n) => n.clone(),
         None => return Ok(None),
     };
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT OR IGNORE INTO favorites
          (server, board, thread_id, board_name, title, rating)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -558,7 +585,7 @@ fn register_next_thread(
             rating
         ],
     )?;
-    Ok(Some(next))
+    Ok(Some((next, inserted > 0)))
 }
 
 /// Reads the raw dat text and returns URLs whose mosaic flag is set to 1.
@@ -733,10 +760,9 @@ mod tests {
             &entries,
         )
         .unwrap();
-        assert!(
-            next.is_some(),
-            "successor Part5863 must be found in subject"
-        );
+        let (entry, inserted) = next.expect("successor Part5863 must be found in subject");
+        assert_eq!(entry.thread_id, "1000000003");
+        assert!(inserted, "first registration must report inserted=true");
 
         let (res_count, rating): (i64, i64) = conn
             .query_row(
@@ -750,6 +776,55 @@ mod tests {
             "next thread must register with res_count=0, not subject's 777"
         );
         assert_eq!(rating, 4, "next thread must inherit the source rating");
+
+        // Re-running on an already-registered successor reports inserted=false.
+        let second = super::register_next_thread(
+            &conn,
+            SERVER,
+            BOARD,
+            "板",
+            4,
+            "ブルアカ Part5862",
+            &entries,
+        )
+        .unwrap();
+        let (_, inserted_again) = second.expect("successor must still match in subject");
+        assert!(
+            !inserted_again,
+            "already-registered successor must report inserted=false"
+        );
+    }
+
+    #[test]
+    fn insert_favorite_needs_fetch_tracks_new_empty_and_populated_rows() {
+        let conn = setup();
+        // New row -> needs initial fetch.
+        assert!(
+            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+                .unwrap(),
+            "newly inserted row must request an initial fetch"
+        );
+        // Existing row still holding 0 stored dat posts -> needs initial fetch.
+        assert!(
+            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+                .unwrap(),
+            "existing row with 0 stored dat posts must still request an initial fetch"
+        );
+        // Once a dat post is stored, re-adding does not need an initial fetch.
+        replace_blob(
+            &conn,
+            SERVER,
+            BOARD,
+            "2000000001",
+            "名無し<>sage<>2025/01/01 ID:abc<>本文1<>スレタイ\n",
+            40,
+        )
+        .unwrap();
+        assert!(
+            !super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+                .unwrap(),
+            "existing row with stored dat posts must skip initial fetch"
+        );
     }
 
     /// Reads the stored `read_res` of the fixture favorite.

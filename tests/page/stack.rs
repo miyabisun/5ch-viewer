@@ -243,10 +243,252 @@ async fn registering_and_removing_re_evaluate_the_view(page: Arc<Page>, app: Arc
     );
 }
 
+async fn dat_hits(app: &Itest, board: &str, thread_id: &str) -> Value {
+    app.get(&format!(
+        "{}/_control/dat-hits/{board}/{thread_id}",
+        app.mock
+    ))
+    .await
+}
+
+async fn registering_by_url_immediately_shows_fetched_title_count_and_posts(
+    page: Arc<Page>,
+    app: Arc<Itest>,
+) {
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127301",
+            "title": "URL直登録スレ",
+            "res_count": 3,
+            "dat_posts": 3,
+            "gone": false,
+        }),
+    )
+    .await;
+
+    visit(&page, &app, "/register").await;
+    shows(&page, "t.$('.add select')").await;
+    page.js(
+        "const sel = t.$('.add select'); \
+         sel.value = 'url'; \
+         sel.dispatchEvent(new Event('change', { bubbles: true })); \
+         const input = t.$('.add input'); \
+         input.value = 'https://egg.5ch.io/test/read.cgi/applism/1771127301/'; \
+         input.dispatchEvent(new Event('input', { bubbles: true }));",
+        Value::Null,
+    )
+    .await;
+    click(&page, &button("追加"), "left").await;
+    until_is(
+        &page,
+        "url input clears after registration",
+        "return t.$('.add input')?.value ?? null;",
+        json!(""),
+    )
+    .await;
+
+    click(&page, "t.$('[data-testid=\"tab-favorites\"]')", "left").await;
+    shows(
+        &page,
+        "[...document.querySelectorAll('.list-pane .thread')].find((el) => el.textContent.includes('URL直登録スレ'))",
+    )
+    .await;
+    until_is(
+        &page,
+        "unread badge shows 3 immediately",
+        "return t.$('.list-pane .thread .unread')?.textContent.trim() ?? null;",
+        json!("3"),
+    )
+    .await;
+    assert_eq!(
+        dat_hits(&app, "applism", "1771127301").await,
+        json!(1),
+        "registration must fetch the initial dat once"
+    );
+
+    click(&page, "t.$('.list-pane .thread .info')", "left").await;
+    shows(&page, "t.text('本文3')").await;
+    shows(&page, "t.text('本文1')").await;
+    assert_eq!(
+        dat_hits(&app, "applism", "1771127301").await,
+        json!(1),
+        "opening an already-fetched thread must not contact 5ch again"
+    );
+}
+
+async fn opening_an_unfetched_thread_auto_reloads_and_updates_list(
+    page: Arc<Page>,
+    app: Arc<Itest>,
+) {
+    // Register while upstream fails temporarily so the favorite enters with 0 stored posts.
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127302",
+            "title": "開封初回取得スレ",
+            "res_count": 4,
+            "dat_posts": 4,
+            "dat_status": 429,
+        }),
+    )
+    .await;
+    app.post(
+        &format!("{}/api/favorites", app.app),
+        json!({"url": "https://egg.5ch.io/test/read.cgi/applism/1771127302/"}),
+    )
+    .await;
+
+    // Upstream recovers before the user opens the thread.
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127302",
+            "title": "開封初回取得スレ",
+            "res_count": 4,
+            "dat_posts": 4,
+        }),
+    )
+    .await;
+
+    visit(&page, &app, "/").await;
+    click(&page, "t.$('.list-pane .thread .info')", "left").await;
+    shows(&page, "t.text('本文4')").await;
+    shows(&page, "t.text('本文1')").await;
+    until_is(
+        &page,
+        "thread title populated after initial fetch",
+        "return t.$('[data-testid=\"thread-title\"]')?.textContent.trim() ?? null;",
+        json!("開封初回取得スレ"),
+    )
+    .await;
+    shows(
+        &page,
+        "[...document.querySelectorAll('.list-pane .thread')].find((el) => el.textContent.includes('開封初回取得スレ'))",
+    )
+    .await;
+}
+
+async fn opening_an_unfetched_thread_shows_error_on_failure_and_recovers(
+    page: Arc<Page>,
+    app: Arc<Itest>,
+) {
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127303",
+            "title": "復旧スレ",
+            "res_count": 2,
+            "dat_posts": 2,
+            "dat_status": 429,
+        }),
+    )
+    .await;
+    app.post(
+        &format!("{}/api/favorites", app.app),
+        json!({"url": "https://egg.5ch.io/test/read.cgi/applism/1771127303/"}),
+    )
+    .await;
+
+    visit(&page, &app, "/egg/applism/1771127303").await;
+    shows(&page, "t.$('[data-testid=\"refresh-error\"]')").await;
+    gone(&page, "t.$('[data-testid=\"thread-start\"]')").await;
+    let overflow = page
+        .js(
+            "return document.documentElement.scrollWidth <= window.innerWidth;",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        overflow,
+        json!(true),
+        "error notice must not cause horizontal overflow"
+    );
+
+    // Recover upstream and click manual refresh.
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127303",
+            "title": "復旧スレ",
+            "res_count": 2,
+            "dat_posts": 2,
+        }),
+    )
+    .await;
+    fire(
+        &page,
+        "[...t.$('.detail-pane').querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === '更新')",
+        "click",
+    )
+    .await;
+    shows(&page, "t.text('本文2')").await;
+    gone(&page, "t.$('[data-testid=\"refresh-error\"]')").await;
+}
+
+async fn opening_a_dead_empty_thread_does_not_reload(page: Arc<Page>, app: Arc<Itest>) {
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127304",
+            "title": "死亡空スレ",
+            "res_count": 0,
+            "blob_posts": 0,
+            "status": "dead",
+        }),
+    )
+    .await;
+
+    visit(&page, &app, "/egg/applism/1771127304").await;
+    until_is(
+        &page,
+        "dead thread title renders",
+        "return t.$('[data-testid=\"thread-title\"]')?.textContent.trim() ?? null;",
+        json!("死亡空スレ"),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        dat_hits(&app, "applism", "1771127304").await,
+        json!(0),
+        "dead thread with 0 posts must not trigger reload on open"
+    );
+    gone(&page, "t.$('[data-testid=\"refresh-error\"]')").await;
+    gone(&page, "t.$('[data-testid=\"thread-start\"]')").await;
+}
+
 pub const TESTS: &[Test] = &[
     test!(
         "footer refresh heals a drifted favorite (meta 117 / blob 111 -> 117 posts shown)",
         footer_refresh_heals_a_drifted_favorite
+    ),
+    test!(
+        "registering by URL immediately fetches dat and opens without re-fetching",
+        registering_by_url_immediately_shows_fetched_title_count_and_posts
+    ),
+    test!(
+        "opening an unfetched active thread auto-reloads posts and updates the list",
+        opening_an_unfetched_thread_auto_reloads_and_updates_list
+    ),
+    test!(
+        "opening an unfetched thread shows non-blocking error on failure and recovers on refresh",
+        opening_an_unfetched_thread_shows_error_on_failure_and_recovers
+    ),
+    test!(
+        "opening a dead empty thread does not trigger reload",
+        opening_a_dead_empty_thread_does_not_reload
     ),
     test!(
         "a post from the viewer is not unread in the list or the news feed",
