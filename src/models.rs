@@ -26,6 +26,19 @@ pub struct AddRequest {
     pub board: Option<String>,
     pub thread_id: Option<String>,
     pub title: Option<String>,
+    pub rating: Option<i64>,
+}
+
+/// Preview metadata for an arbitrary 5ch thread URL.
+#[derive(Debug, Serialize)]
+pub struct ThreadPreviewResponse {
+    pub server: String,
+    pub board: String,
+    pub thread_id: String,
+    pub title: String,
+    pub already_favorite: bool,
+    pub rating: Option<i64>,
+    pub archived: bool,
 }
 
 #[derive(Debug, Deserialize)]

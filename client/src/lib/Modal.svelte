@@ -2,12 +2,20 @@
   // Reusable modal: close via the top-right ×, a scrim (outside) click, or Esc.
   // The bottom "閉じる" button convention is intentionally dropped in favor of
   // this shared behavior so all modals (anchor tree, favorites menu, ...) match.
+  import { onMount } from 'svelte'
   import Icon from './Icon.svelte'
 
   let { onclose, children, header } = $props()
+  let bgEl
+  let dialogEl
 
   function onKey(e) {
-    if (e.key === 'Escape') onclose()
+    if (e.key !== 'Escape') return
+    // When modals are stacked (e.g. a URL menu over an anchor/search modal),
+    // Esc closes only the topmost layer.
+    const modals = document.querySelectorAll('.modal-bg')
+    if (modals.length > 0 && modals[modals.length - 1] !== bgEl) return
+    onclose()
   }
   // Close only when the scrim itself (not the dialog) is clicked. Checking the
   // target avoids a click handler on the dialog (a11y) while still closing on
@@ -15,15 +23,27 @@
   function onScrimClick(e) {
     if (e.target === e.currentTarget) onclose()
   }
+
+  onMount(() => {
+    const prevFocus = document.activeElement
+    if (dialogEl && !dialogEl.contains(prevFocus)) {
+      dialogEl.focus({ preventScroll: true })
+    }
+    return () => {
+      if (prevFocus instanceof HTMLElement && prevFocus.isConnected) {
+        prevFocus.focus({ preventScroll: true })
+      }
+    }
+  })
 </script>
 
 <svelte:window onkeydown={onKey} />
 
 <!-- Scrim: clicking outside the dialog closes it. -->
-<div class="modal-bg" role="presentation" onclick={onScrimClick}>
+<div class="modal-bg" bind:this={bgEl} role="presentation" onclick={onScrimClick}>
   <!-- Dialog: grid layout — row 1 has optional header (left) + × button (right, 30px fixed);
        row 2 spans full width and holds the scrollable content. -->
-  <div class="modal" role="dialog" aria-modal="true" tabindex="-1">
+  <div class="modal" bind:this={dialogEl} role="dialog" aria-modal="true" tabindex="-1">
     <!-- Header cell: row 1, column 1. Absent when no header snippet is passed;
          the × button alone keeps the row height via minmax(30px, auto). -->
     {#if header}
@@ -67,6 +87,11 @@
     grid-template-columns: 1fr 36px;
     grid-template-rows: minmax(36px, auto) 1fr;
     gap: 0 4px;
+  }
+  /* Dialog shell is focused programmatically on open to place Tab order inside;
+     interactive controls inside keep the shared :focus-visible ring. */
+  .modal:focus {
+    outline: none;
   }
   .modal-header {
     grid-row: 1;

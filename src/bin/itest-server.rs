@@ -58,6 +58,12 @@ struct MockThread {
     dat_status: Option<u16>,
     /// Optional image URLs to embed in the dat body (appended to post 1).
     image_urls: Vec<String>,
+    /// Whether this thread appears in `subject.txt` (defaults to true).
+    in_subject: bool,
+    /// Optional explicit HTTP status code for `subject.txt` on this board.
+    subject_status: Option<u16>,
+    /// Optional custom body text for post 1.
+    post1_body: Option<String>,
 }
 
 /// Mock state: programmed threads plus per-board subject.txt and per-thread dat GET counts.
@@ -95,11 +101,16 @@ fn sjis(text: &str) -> Vec<u8> {
 /// Builds a dat body as UTF-8 text with `n` posts. The first post carries the thread title.
 /// Optionally embeds `image_urls` into the body of post 1 (space-separated).
 /// Used for DB seeding (`dat_blobs.raw` is UTF-8 TEXT).
-fn build_dat_text(title: &str, n: i64) -> String {
-    build_dat_text_with_images(title, n, &[])
+fn default_true() -> bool {
+    true
 }
 
-fn build_dat_text_with_images(title: &str, n: i64, image_urls: &[String]) -> String {
+fn build_dat_text_with_options(
+    title: &str,
+    n: i64,
+    image_urls: &[String],
+    post1_body: Option<&str>,
+) -> String {
     let mut s = String::new();
     for i in 1..=n {
         let title_field = if i == 1 { title } else { "" };
@@ -108,19 +119,26 @@ fn build_dat_text_with_images(title: &str, n: i64, image_urls: &[String]) -> Str
         } else {
             String::new()
         };
-        writeln!(
-            s,
-            "名無し<>sage<>2025/01/01 00:00 ID:abc{i}<>本文{i}{image_suffix}<>{title_field}"
-        )
-        .expect("writing into a String is infallible");
+        let base_body = if i == 1 {
+            post1_body.unwrap_or("本文1")
+        } else {
+            ""
+        };
+        if i == 1 {
+            writeln!(
+                s,
+                "名無し<>sage<>2025/01/01 00:00 ID:abc{i}<>{base_body}{image_suffix}<>{title_field}"
+            )
+            .expect("writing into a String is infallible");
+        } else {
+            writeln!(
+                s,
+                "名無し<>sage<>2025/01/01 00:00 ID:abc{i}<>本文{i}{image_suffix}<>{title_field}"
+            )
+            .expect("writing into a String is infallible");
+        }
     }
     s
-}
-
-/// Builds a dat body as `Shift_JIS` bytes with `n` posts. The first post carries the thread title.
-/// Used for mock HTTP responses that mimic the real 5ch server (which always returns Shift-JIS).
-fn build_dat_sjis(title: &str, n: i64) -> Vec<u8> {
-    sjis(&build_dat_text(title, n))
 }
 
 #[derive(Deserialize)]
@@ -139,6 +157,15 @@ struct ThreadCtl {
     /// Optional image URLs to embed in the dat body for image-cache integration tests.
     #[serde(default)]
     image_urls: Vec<String>,
+    /// Whether this thread appears in `subject.txt` (defaults to true).
+    #[serde(default = "default_true")]
+    in_subject: bool,
+    /// Optional explicit HTTP status code for `subject.txt` on this board.
+    #[serde(default)]
+    subject_status: Option<u16>,
+    /// Optional custom body text for post 1.
+    #[serde(default)]
+    post1_body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +181,10 @@ struct SeedCtl {
     status: Option<String>,
     #[serde(default)]
     rating: i64,
+    #[serde(default)]
+    post1_body: Option<String>,
+    #[serde(default)]
+    allow_empty_title: bool,
 }
 
 // ---- mock 5ch handlers -----------------------------------------------------
@@ -161,8 +192,21 @@ struct SeedCtl {
 async fn mock_subject(State(mock): State<MockState>, AxPath(board): AxPath<String>) -> Response {
     let mut inner = lock(&mock);
     *inner.subject_hits.entry(board.clone()).or_insert(0) += 1;
+    if let Some(code) = inner
+        .threads
+        .values()
+        .filter(|t| t.board == board)
+        .find_map(|t| t.subject_status)
+    {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (status, "mock subject error").into_response();
+    }
     let mut lines = String::new();
-    for t in inner.threads.values().filter(|t| t.board == board) {
+    for t in inner
+        .threads
+        .values()
+        .filter(|t| t.board == board && t.in_subject)
+    {
         writeln!(lines, "{}.dat<>{} ({})", t.thread_id, t.title, t.res_count)
             .expect("writing into a String is infallible");
     }
@@ -191,7 +235,12 @@ async fn mock_dat(
             (code, "mock error").into_response()
         }
         Some(t) if !t.gone => {
-            let dat_text = build_dat_text_with_images(&t.title, t.dat_posts, &t.image_urls);
+            let dat_text = build_dat_text_with_options(
+                &t.title,
+                t.dat_posts,
+                &t.image_urls,
+                t.post1_body.as_deref(),
+            );
             let dat_bytes = sjis(&dat_text);
             (StatusCode::OK, dat_bytes).into_response()
         }
@@ -320,6 +369,9 @@ async fn ctl_thread(State(mock): State<MockState>, Json(c): Json<ThreadCtl>) -> 
             gone: c.gone,
             dat_status: c.dat_status,
             image_urls: c.image_urls,
+            in_subject: c.in_subject,
+            subject_status: c.subject_status,
+            post1_body: c.post1_body,
         },
     );
     let _ = c.server;
@@ -477,15 +529,15 @@ async fn ctl_seed(
     State(app): State<AppState>,
     Json(c): Json<SeedCtl>,
 ) -> Result<Json<bool>, AppError> {
-    let title = if c.title.is_empty() {
+    let title = if c.title.is_empty() && !c.allow_empty_title {
         "テストスレ".to_string()
     } else {
         c.title
     };
     // Build UTF-8 dat text for DB storage (dat_blobs.raw is TEXT, Shift-JIS decoded once on write).
-    let dat_text = build_dat_text(&title, c.blob_posts);
+    let dat_text = build_dat_text_with_options(&title, c.blob_posts, &[], c.post1_body.as_deref());
     // Compute the Shift-JIS byte length so the HEAD gate has an accurate baseline.
-    let dat_bytes = viewer_of_5ch::db::to_i64(build_dat_sjis(&title, c.blob_posts).len());
+    let dat_bytes = viewer_of_5ch::db::to_i64(sjis(&dat_text).len());
     let status = c.status.unwrap_or_else(|| "active".to_string());
     let conn = lock(&app.db);
     conn.execute(

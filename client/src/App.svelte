@@ -119,6 +119,10 @@
     // full-screen thread view. The route descriptor is the same either way.
     push({ page: 'favorites', thread: fav })
   }
+  function openThread(ref) {
+    const found = favFor(ref)
+    open(found.title ? found : { ...found, title: ref.title || '' })
+  }
   function back() {
     current = null
     push({ page })
@@ -191,6 +195,7 @@
         <ThreadView
           fav={current}
           onback={back}
+          onopen={openThread}
           onprogress={onProgress}
           onupdate={load}
           {ngIds}
@@ -356,6 +361,8 @@
   /* Menu actions: modal-presented stack of full-width default buttons
      (DESIGN.md Menus), with caption-muted section labels. */
   :global(.menu .action) {
+    display: block;
+    box-sizing: border-box;
     width: 100%;
     padding: 12px;
     border: 1px solid var(--border);
@@ -364,11 +371,23 @@
     color: var(--on-surface);
     cursor: pointer;
     text-align: center;
+    text-decoration: none;
     font-size: 15px;
     font-weight: 500;
+    font-family: inherit;
+    line-height: 1.2;
   }
   :global(.menu .action:hover) {
     background: var(--border);
+  }
+  :global(.menu .action.primary) {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--surface-raised);
+    font-weight: 600;
+  }
+  :global(.menu .action.primary:hover) {
+    background: var(--accent);
   }
   /* Disabled action (e.g. find-next in flight): dim, no hover, default cursor. */
   :global(.menu .action:disabled) {
@@ -377,6 +396,9 @@
   }
   :global(.menu .action:disabled:hover) {
     background: var(--surface-raised);
+  }
+  :global(.menu .action.primary:disabled:hover) {
+    background: var(--accent);
   }
   :global(.menu .action.danger) {
     color: var(--danger);

@@ -190,6 +190,8 @@ async fn phone_write_left_refresh_right(page: Arc<Page>, app: Arc<Itest>) {
 
 const LONG_ID: &str = "verylongidAAAAAAAAAAAAAAAAAAAA";
 const LONG_URL: &str = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const LONG_FIVECH_URL: &str =
+    "https://egg.5ch.io/test/read.cgi/applism/1771127999/l50?extra=aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WACCHOI_NAME: &str = "iPhone774G </b>(ﾜｯﾁｮｲ 7bb6-83IP [2400::])<b>";
 
 /// The answers of a thread whose posts are as wide as a post gets: a long ID, a long URL, a
@@ -200,7 +202,12 @@ async fn wide_thread(page: &Page) {
             "date": format!("2025/01/01(水) 00:0{}:00.00 ID:{id}", num - 1)})
     };
     let res = json!([
-        post(1, WACCHOI_NAME, LONG_ID, format!("本文1 {LONG_URL}")),
+        post(
+            1,
+            WACCHOI_NAME,
+            LONG_ID,
+            format!("本文1 {LONG_URL} {LONG_FIVECH_URL}")
+        ),
         post(2, WACCHOI_NAME, LONG_ID, "&gt;&gt;1 本文2".into()),
         post(3, "名無し", "c", "&gt;&gt;2 本文3".into()),
         post(4, "名無し", "d", "&gt;&gt;3 本文4".into()),
@@ -225,6 +232,15 @@ async fn wide_thread(page: &Page) {
             {"pattern": "^/api/(ng-ids|ng-words|ng-wacchoi)$", "method": "GET", "json": []},
             {"pattern": "^/api/(ng-ids|ng-words|ng-wacchoi)$", "json": {"ok": true}},
             {"pattern": "/(id|wacchoi)-search$", "json": found},
+            {"pattern": "/api/threads/.+/preview$", "json": {
+                "server": "egg",
+                "board": "applism",
+                "thread_id": "1771127999",
+                "title": "モーダルオーバーフローテストスレ Part2 とても長いスレッドタイトルxxxxxxxxxxxxxxxxxxxx",
+                "already_favorite": false,
+                "rating": null,
+                "archived": false
+            }},
         ]),
     )
     .await;
@@ -342,6 +358,19 @@ async fn anchor_tree_modal(page: Arc<Page>, app: Arc<Itest>) {
     fits(&page).await;
 }
 
+async fn url_menu_modal(page: Arc<Page>, app: Arc<Itest>) {
+    on_a_phone(&page, &app).await;
+    fire(
+        &page,
+        "t.$('.res[data-res=\"1\"] .body a[href*=\"5ch.io\"]')",
+        "contextmenu",
+    )
+    .await;
+    shows(&page, "t.$('[data-testid=\"url-menu\"]')").await;
+    shows(&page, &button("新規スレッドとして登録")).await;
+    fits(&page).await;
+}
+
 async fn desktop_post_form_width(page: Arc<Page>, app: Arc<Itest>) {
     page.look("light", 1024, 800, 1.0, false).await;
     wide_thread(&page).await;
@@ -419,6 +448,10 @@ pub const TESTS: &[Test] = &[
     test!(
         "phone: no horizontal overflow: anchor-tree modal (deep >>N chain + long URL)",
         anchor_tree_modal
+    ),
+    test!(
+        "phone: no horizontal overflow: url-menu modal (long 5ch URL + long title)",
+        url_menu_modal
     ),
     test!(
         "desktop viewport (1024px): post-form keeps a comfortable width",

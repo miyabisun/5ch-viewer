@@ -834,3 +834,240 @@ async fn an_ng_id_cannot_be_created_without_a_board_scope() {
     app.post(&ng(&app, "ids", ""), scoped.clone()).await;
     assert_eq!(rules(&app, &ng(&app, "ids", "")).await, vec![scoped]);
 }
+
+// ---- thread preview API & rating-enabled favorite creation ----
+
+const PREVIEW_TARGET: Favorite = Favorite {
+    server: "egg",
+    board: "applism",
+    thread_id: "1771127501",
+    title: "ブルアカ総合 Part5863",
+};
+
+fn preview_url(app: &Itest, server: &str, board: &str, thread_id: &str) -> String {
+    format!(
+        "{}/api/threads/{server}/{board}/{thread_id}/preview",
+        app.app
+    )
+}
+
+#[tokio::test]
+async fn preview_returns_stored_favorite_without_contacting_5ch() {
+    let app = Itest::start();
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": PREVIEW_TARGET.server,
+            "board": PREVIEW_TARGET.board,
+            "thread_id": PREVIEW_TARGET.thread_id,
+            "title": PREVIEW_TARGET.title,
+            "res_count": 5,
+            "blob_posts": 5,
+            "rating": 4,
+        }),
+    )
+    .await;
+
+    let res = app
+        .get(&preview_url(
+            &app,
+            PREVIEW_TARGET.server,
+            PREVIEW_TARGET.board,
+            PREVIEW_TARGET.thread_id,
+        ))
+        .await;
+    assert_eq!(res["already_favorite"], json!(true), "{res}");
+    assert_eq!(res["title"], json!(PREVIEW_TARGET.title), "{res}");
+    assert_eq!(res["rating"], json!(4), "{res}");
+    assert_eq!(res["archived"], json!(false), "{res}");
+    assert_eq!(subject_hits(&app, PREVIEW_TARGET.board).await, json!(0));
+    assert_eq!(
+        dat_hits(&app, PREVIEW_TARGET.board, PREVIEW_TARGET.thread_id).await,
+        json!(0)
+    );
+}
+
+#[tokio::test]
+async fn preview_fetches_title_from_subject_for_unregistered_and_empty_title_favorite() {
+    let app = Itest::start();
+    program(&app, &PREVIEW_TARGET, 12, 12, json!({})).await;
+
+    // Unregistered thread: resolves title from subject.txt without fetching dat.
+    let res = app
+        .get(&preview_url(
+            &app,
+            PREVIEW_TARGET.server,
+            PREVIEW_TARGET.board,
+            PREVIEW_TARGET.thread_id,
+        ))
+        .await;
+    assert_eq!(res["already_favorite"], json!(false), "{res}");
+    assert_eq!(res["title"], json!(PREVIEW_TARGET.title), "{res}");
+    assert_eq!(res["rating"], Value::Null, "{res}");
+    assert_eq!(subject_hits(&app, PREVIEW_TARGET.board).await, json!(1));
+    assert_eq!(
+        dat_hits(&app, PREVIEW_TARGET.board, PREVIEW_TARGET.thread_id).await,
+        json!(0)
+    );
+
+    // Registered favorite with empty stored title: still reports already_favorite=true and fetches title.
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": PREVIEW_TARGET.server,
+            "board": PREVIEW_TARGET.board,
+            "thread_id": PREVIEW_TARGET.thread_id,
+            "title": "",
+            "allow_empty_title": true,
+            "res_count": 0,
+            "blob_posts": 0,
+            "rating": 2,
+        }),
+    )
+    .await;
+    let res2 = app
+        .get(&preview_url(
+            &app,
+            PREVIEW_TARGET.server,
+            PREVIEW_TARGET.board,
+            PREVIEW_TARGET.thread_id,
+        ))
+        .await;
+    assert_eq!(res2["already_favorite"], json!(true), "{res2}");
+    assert_eq!(res2["title"], json!(PREVIEW_TARGET.title), "{res2}");
+    assert_eq!(res2["rating"], json!(2), "{res2}");
+}
+
+#[tokio::test]
+async fn preview_falls_back_to_dat_first_line_when_absent_from_subject() {
+    let app = Itest::start();
+    program(&app, &PREVIEW_TARGET, 10, 3, json!({"in_subject": false})).await;
+
+    let res = app
+        .get(&preview_url(
+            &app,
+            PREVIEW_TARGET.server,
+            PREVIEW_TARGET.board,
+            PREVIEW_TARGET.thread_id,
+        ))
+        .await;
+    assert_eq!(res["already_favorite"], json!(false), "{res}");
+    assert_eq!(res["title"], json!(PREVIEW_TARGET.title), "{res}");
+    assert_eq!(subject_hits(&app, PREVIEW_TARGET.board).await, json!(1));
+    assert_eq!(
+        dat_hits(&app, PREVIEW_TARGET.board, PREVIEW_TARGET.thread_id).await,
+        json!(1)
+    );
+}
+
+#[tokio::test]
+async fn preview_handles_gone_upstream_error_and_ssrf_validation() {
+    let app = Itest::start();
+
+    // Missing from subject and 404 dat -> returns 200 with empty title.
+    program(
+        &app,
+        &PREVIEW_TARGET,
+        0,
+        0,
+        json!({"in_subject": false, "gone": true}),
+    )
+    .await;
+    let (status, body) = app
+        .send(
+            Method::GET,
+            &preview_url(
+                &app,
+                PREVIEW_TARGET.server,
+                PREVIEW_TARGET.board,
+                PREVIEW_TARGET.thread_id,
+            ),
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["title"], json!(""), "{body}");
+    assert_eq!(body["already_favorite"], json!(false), "{body}");
+
+    // Upstream failure on both subject and dat -> 502.
+    program(
+        &app,
+        &PREVIEW_TARGET,
+        0,
+        0,
+        json!({"subject_status": 429, "dat_status": 429}),
+    )
+    .await;
+    let (err_status, _) = app
+        .send(
+            Method::GET,
+            &preview_url(
+                &app,
+                PREVIEW_TARGET.server,
+                PREVIEW_TARGET.board,
+                PREVIEW_TARGET.thread_id,
+            ),
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(err_status, 502);
+
+    // SSRF validation rejects non-numeric thread_id and invalid board/server segments.
+    for (s, b, t) in [
+        ("egg", "applism", "12a3"),
+        ("egg.evil", "applism", "1771127501"),
+        ("egg", "bo.ard", "1771127501"),
+    ] {
+        let (bad_status, _) = app
+            .send(Method::GET, &preview_url(&app, s, b, t), &Value::Null)
+            .await;
+        assert_eq!(bad_status, 400, "{s}/{b}/{t}");
+    }
+}
+
+#[tokio::test]
+async fn add_favorite_accepts_optional_rating_and_rejects_out_of_range() {
+    let app = Itest::start();
+    program(&app, &PREVIEW_TARGET, 4, 4, json!({})).await;
+
+    for invalid in [-1, 6] {
+        let (status, _) = app
+            .send(
+                Method::POST,
+                &format!("{}/api/favorites", app.app),
+                &json!({
+                    "server": PREVIEW_TARGET.server,
+                    "board": PREVIEW_TARGET.board,
+                    "thread_id": PREVIEW_TARGET.thread_id,
+                    "title": PREVIEW_TARGET.title,
+                    "rating": invalid,
+                }),
+            )
+            .await;
+        assert_eq!(status, 400, "rating={invalid} must be rejected");
+    }
+    assert!(favorites(&app).await.is_empty());
+
+    let added = app
+        .post(
+            &format!("{}/api/favorites", app.app),
+            json!({
+                "server": PREVIEW_TARGET.server,
+                "board": PREVIEW_TARGET.board,
+                "thread_id": PREVIEW_TARGET.thread_id,
+                "title": PREVIEW_TARGET.title,
+                "rating": 4,
+            }),
+        )
+        .await;
+    assert_eq!(added["ok"], json!(true), "{added}");
+
+    let listed = favorites(&app).await;
+    let row = listed
+        .iter()
+        .find(|f| f["thread_id"] == json!(PREVIEW_TARGET.thread_id))
+        .expect("favorite registered with rating 4 must appear");
+    assert_eq!(row["rating"], json!(4));
+    assert_eq!(row["res_count"], json!(4));
+    assert_eq!(stored_posts(&app, &PREVIEW_TARGET).await, 4);
+}

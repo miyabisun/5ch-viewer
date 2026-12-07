@@ -79,6 +79,11 @@ export const api = {
   // successor thread if it exists. Returns { found, thread_id, title } or { found: false }.
   findNext: (s, b, t) =>
     request('POST', `/api/favorites/${s}/${b}/${t}/find-next`, {}, { cache: 'no-store' }),
+  // Preview metadata for an arbitrary 5ch thread URL (title + already_favorite status).
+  previewThread: (s, b, t) =>
+    request('GET', `/api/threads/${s}/${b}/${t}/preview`, undefined, {
+      cache: 'no-store',
+    }),
   setImageMosaic: (url) => request('POST', '/api/images/mosaic', { url }),
   unsetImageMosaic: (url) => request('DELETE', '/api/images/mosaic', { url }),
 }

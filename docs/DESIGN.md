@@ -169,6 +169,20 @@ Domain components on top of the Sumi recipes:
   the body is Sumi's reading surface — and the menu's copy-body action
   compensates on touch. This applies uniformly to every res body
   rendering (main list, anchor tree, ID/wacchoi search modals).
+- **5ch thread URL context menu (thread view):** right-click (PC) or 500ms
+  touch long-press on a 5ch thread link inside any res body (main list,
+  anchor tree, ID/wacchoi list, search result modals) opens a dedicated Sumi
+  context menu modal (`width: 100%`, `min-width: min(18rem, 100%)` so buttons
+  align flush with the modal header on PC and fit 390px phones with zero
+  horizontal overflow). The link keeps unconditional
+  `-webkit-touch-callout: none`, stops propagation to the card reply menu,
+  and cancels the trailing synthetic click after a touch long-press. Within
+  the modal, at most one action takes the Primary accent fill (`.action.primary`,
+  matching the post/NG-word submit contrast in both Washi and Sumi);
+  remaining actions stay default `.action` buttons separated by caption-size
+  `.section-label` headings, with quiet `muted` status/URL text and inline
+  `.error` notices on failure. When stacked above another modal, Esc closes
+  only the topmost layer.
 - **Read-position dividers (thread view, newest-first model):** three hr-style
   ruled lines rendered around res cards in the main list only — the
   **thread end** (label 「おわり」) before the newest res, the

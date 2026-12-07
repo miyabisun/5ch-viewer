@@ -469,6 +469,99 @@ async fn opening_a_dead_empty_thread_does_not_reload(page: Arc<Page>, app: Arc<I
     gone(&page, "t.$('[data-testid=\"thread-start\"]')").await;
 }
 
+async fn res_url_menu_registers_next_thread_keeping_rating_and_fetches_dat(
+    page: Arc<Page>,
+    app: Arc<Itest>,
+) {
+    let next_url = "https://egg.5ch.io/test/read.cgi/applism/1771127402/";
+    // Seed currently viewed thread with rating=4 and a link to the next thread in post 1.
+    app.post(
+        &format!("{}/_control/seed-favorite", app.app),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127401",
+            "title": "【ブルアカ】ブルーアーカイブ -Blue Archive- Part5843",
+            "res_count": 2,
+            "blob_posts": 2,
+            "rating": 4,
+            "post1_body": format!("次スレ {next_url}"),
+        }),
+    )
+    .await;
+    // Program the next thread on the mock 5ch server.
+    app.post(
+        &format!("{}/_control/thread", app.mock),
+        json!({
+            "server": "egg",
+            "board": "applism",
+            "thread_id": "1771127402",
+            "title": "【ブルアカ】ブルーアーカイブ -Blue Archive- Part5844",
+            "res_count": 3,
+            "dat_posts": 3,
+            "gone": false,
+        }),
+    )
+    .await;
+
+    visit(&page, &app, "/egg/applism/1771127401").await;
+    shows(
+        &page,
+        "t.$('.res[data-res=\"1\"] .body a[href*=\"1771127402\"]')",
+    )
+    .await;
+
+    fire(
+        &page,
+        "t.$('.res[data-res=\"1\"] .body a[href*=\"1771127402\"]')",
+        "contextmenu",
+    )
+    .await;
+    shows(&page, "t.$('[data-testid=\"url-menu\"]')").await;
+    shows(&page, &button("次スレとして登録（★4）")).await;
+    shows(&page, &button("新規スレッドとして登録")).await;
+
+    click(&page, &button("次スレとして登録（★4）"), "left").await;
+    until_is(
+        &page,
+        "url menu shows next-thread registered status",
+        "return t.$('[data-testid=\"url-menu-status\"]')?.textContent.trim() ?? null;",
+        json!("次スレとして登録しました（★4）"),
+    )
+    .await;
+    // Favorites list in left pane updates immediately and dat was eagerly fetched.
+    shows(
+        &page,
+        "[...document.querySelectorAll('.list-pane .thread')].find((el) => el.textContent.includes('Part5844'))",
+    )
+    .await;
+    assert_eq!(
+        dat_hits(&app, "applism", "1771127402").await,
+        json!(1),
+        "registering from url-menu must eagerly fetch dat once"
+    );
+
+    // Check DB persisted rating=4 and res_count=3.
+    let listed = app.get(&format!("{}/api/favorites", app.app)).await;
+    let added = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["thread_id"] == json!("1771127402"))
+        .expect("next thread registered in DB");
+    assert_eq!(added["rating"], json!(4), "{added}");
+    assert_eq!(added["res_count"], json!(3), "{added}");
+
+    // Open the registered thread directly from the menu without re-fetching dat.
+    click(&page, &button("このスレを開く"), "left").await;
+    shows(&page, "t.text('本文3')").await;
+    assert_eq!(
+        dat_hits(&app, "applism", "1771127402").await,
+        json!(1),
+        "opening the newly registered thread must use stored dat"
+    );
+}
+
 pub const TESTS: &[Test] = &[
     test!(
         "footer refresh heals a drifted favorite (meta 117 / blob 111 -> 117 posts shown)",
@@ -505,5 +598,9 @@ pub const TESTS: &[Test] = &[
     test!(
         "registering from the modal and removing from the NG menu both re-evaluate the view",
         registering_and_removing_re_evaluate_the_view
+    ),
+    test!(
+        "res URL context menu registers next thread with inherited rating and eager dat fetch",
+        res_url_menu_registers_next_thread_keeping_rating_and_fetches_dat
     ),
 ];

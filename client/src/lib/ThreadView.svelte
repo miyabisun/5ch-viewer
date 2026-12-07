@@ -13,6 +13,7 @@
     wacchoiWeekKey,
   } from './wacchoi.js'
   import { linkify, extractImageUrls, ANCHOR_RE } from './linkify.js'
+  import { isSameThread, parseFivechThreadUrl } from './thread-url.js'
   import { scopedTo, findNgWord, isValidNgWord } from './ng.js'
   import { resBodyText } from './res-text.js'
   import { copyText } from './clipboard.js'
@@ -21,10 +22,12 @@
   import Modal from './Modal.svelte'
   import ImageViewer from './ImageViewer.svelte'
   import Icon from './Icon.svelte'
+  import UrlMenu from './UrlMenu.svelte'
 
   let {
     fav,
     onback,
+    onopen = () => {},
     onprogress = () => {},
     onupdate = () => {},
     ngIds = [],
@@ -179,6 +182,7 @@
     flushProgress()
     destroyed = true
     cancelOlderWork()
+    clearTimeout(urlPressTimer)
     if (restoreFrame != null) cancelAnimationFrame(restoreFrame)
     if (settleFrame != null) cancelAnimationFrame(settleFrame)
     observer?.disconnect()
@@ -305,7 +309,8 @@
       wacchoiSearchLoading ||
       wacchoiSearchResult != null ||
       imageMenu != null ||
-      imageViewerState != null
+      imageViewerState != null ||
+      urlMenu != null
     )
   }
 
@@ -553,12 +558,84 @@
     return [...ancestors, { num: anchorRoot, depth: selfDepth, highlight: true }, ...descendants]
   })
 
+  // --- 5ch thread URL context menu ---
+  // Parsed 5ch thread URL target for the active URL menu, or null (closed).
+  let urlMenu = $state(null)
+  let urlPressTimer
+  let urlLongPressed = false
+  let urlPressStart = null
+
+  function fivechUrlFromTarget(target) {
+    const link = target?.closest?.('a[href]')
+    if (!link) return null
+    return parseFivechThreadUrl(link.getAttribute('href'))
+  }
+
+  function openUrlMenu(parsed) {
+    if (urlMenu && isSameThread(urlMenu, parsed)) return
+    urlMenu = parsed
+  }
+
+  function closeUrlMenu() {
+    urlMenu = null
+    urlLongPressed = false
+  }
+
+  function onUrlBodyClick(e) {
+    // After a 5ch URL touch long-press opened the URL menu, suppress the trailing
+    // synthetic click so the browser does not open the link externally.
+    if (urlLongPressed) {
+      urlLongPressed = false
+      e.preventDefault()
+      e.stopPropagation()
+      return true
+    }
+    return false
+  }
+
+  function onBodyContextMenu(e) {
+    const parsed = fivechUrlFromTarget(e.target)
+    if (!parsed) return
+    e.preventDefault()
+    e.stopPropagation()
+    openUrlMenu(parsed)
+  }
+
+  function onBodyPointerDown(e) {
+    const parsed = fivechUrlFromTarget(e.target)
+    if (!parsed) return
+    if (e.pointerType !== 'touch') return
+    // Prevent the parent .res card from starting its own long-press reply menu.
+    e.stopPropagation()
+    urlLongPressed = false
+    urlPressStart = { x: e.clientX, y: e.clientY }
+    clearTimeout(urlPressTimer)
+    urlPressTimer = setTimeout(() => {
+      urlLongPressed = true
+      openUrlMenu(parsed)
+    }, 500)
+  }
+
+  function onBodyPointerMove(e) {
+    if (!urlPressStart) return
+    if (Math.abs(e.clientX - urlPressStart.x) > 10 || Math.abs(e.clientY - urlPressStart.y) > 10) {
+      cancelUrlPress()
+    }
+  }
+
+  function cancelUrlPress() {
+    clearTimeout(urlPressTimer)
+    urlPressStart = null
+  }
+
   // Body click (shared by list and modal). Follow the anchor or open wacchoi list when tapped.
   function onBodyClick(e) {
+    if (onUrlBodyClick(e)) return
     // After a card long-press opened the reply menu, swallow the trailing click so it
     // does not follow an anchor / open a list on top of the menu.
     if (cardLongPressed) {
       cardLongPressed = false
+      e.preventDefault()
       e.stopPropagation()
       return
     }
@@ -598,7 +675,8 @@
       ignore =
         e.touches.length > 1 ||
         !!e.target.closest('.anchor') ||
-        !!e.target.closest('.wacchoi-badge')
+        !!e.target.closest('.wacchoi-badge') ||
+        !!fivechUrlFromTarget(e.target)
       const t = e.touches[0]
       startX = t.clientX
       startY = t.clientY
@@ -1205,7 +1283,19 @@
 <!-- resNum is used by the surrounding card's reply-menu handlers. -->
 {#snippet body(html, resNum)}
   {@const images = extractImageUrls(html)}
-  <div class="body" role="presentation" onclick={onBodyClick}>{@html linkify(html)}</div>
+  <div
+    class="body"
+    role="presentation"
+    onclick={onBodyClick}
+    oncontextmenu={onBodyContextMenu}
+    onpointerdown={onBodyPointerDown}
+    onpointermove={onBodyPointerMove}
+    onpointerup={cancelUrlPress}
+    onpointerleave={cancelUrlPress}
+    onpointercancel={cancelUrlPress}
+  >
+    {@html linkify(html)}
+  </div>
   {#if images.length > 0}
     <div class="thumb-strip">
       {#each images as img, indexInRes}
@@ -1631,7 +1721,19 @@
                   <span class="num">{r.num}</span>
                   <span class="name">{formatName(r.name)}</span>
                   <span class="date">{r.date}</span>
-                  <div class="body" role="presentation">{@html linkify(r.body)}</div>
+                  <div
+                    class="body"
+                    role="presentation"
+                    onclick={onUrlBodyClick}
+                    oncontextmenu={onBodyContextMenu}
+                    onpointerdown={onBodyPointerDown}
+                    onpointermove={onBodyPointerMove}
+                    onpointerup={cancelUrlPress}
+                    onpointerleave={cancelUrlPress}
+                    onpointercancel={cancelUrlPress}
+                  >
+                    {@html linkify(r.body)}
+                  </div>
                 </div>
               {/each}
             {/each}
@@ -1789,6 +1891,23 @@
   closeIdSearch,
 )}
 
+<!-- 5ch thread URL context menu: rendered last so it stacks above anchor/ID/search modals. -->
+{#if urlMenu != null}
+  <UrlMenu
+    target={urlMenu}
+    currentThread={{
+      server: fav.server,
+      board: fav.board,
+      thread_id: fav.thread_id,
+      title: data?.title || fav.title || '',
+      rating: fav.rating ?? 0,
+    }}
+    onclose={closeUrlMenu}
+    onregistered={onupdate}
+    {onopen}
+  />
+{/if}
+
 <style>
   /* Thread view: fills the full height of its container (detail-pane on PC, viewport on phone).
      Flex column so header / body / pull-panel / footer stack vertically. */
@@ -1896,6 +2015,7 @@
   :global(.body a:visited) {
     color: var(--link);
     text-decoration: underline;
+    -webkit-touch-callout: none;
   }
   :global(.body a:hover) {
     text-decoration: none;

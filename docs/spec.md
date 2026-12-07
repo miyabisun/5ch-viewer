@@ -126,6 +126,7 @@ novel-server を踏襲し、**1 つの Rust バイナリ**でフロント配信�
 | スレを開く | 保存済み dat を表示（1 件以上なら 5ch アクセスなし。0 件かつ非 dead の未取得スレは即座に reload で初回取得） |
 | スレ内の更新ボタン / 投稿成功後 | dat の HEAD サイズ比較、一致しなければ全文 GET（6.3） |
 | お気に入り登録 / 次スレ登録（手動・自動） | 板の SETTING.TXT を 1 回（お気に入り登録時のみ）+ 初回 dat を全文 GET |
+| レス内 5ch URL メニューのプレビュー | DB 登録済みかつタイトルありなら 5ch アクセスなし。未登録・タイトル空なら `subject.txt` → 未発見時は `dat` 1 行目からタイトル取得 |
 | スレタイ検索 | ff5ch.syoboi.jp をラップ（第三者） |
 | バックグラウンド監視 | 板ごとに subject.txt を 1 回 + 件数比較で必要な dat を全文 GET（8.3） |
 
@@ -245,6 +246,16 @@ CREATE TABLE IF NOT EXISTS dat_blobs (
   抽出（5ch-spec 参照、`parse_thread_url` 再利用）。
 - **(B) URL 直接登録**（ChMate 移行用）: スレ URL を貼り付け、`parse_thread_url` で
   分解。登録時に SETTING.TXT で board_name を取得。
+- **(C) レス内 5ch URL コンテキストメニュー**: レス本文内（メイン一覧・アンカーツリー・
+  ID/ワッチョイ一覧・検索結果モーダル）の 5ch スレッド URL（`5ch.io` / `5ch.net`、
+  `read.cgi` 形式・短縮形式、`ttp`/`ttps` 正規化済み）に対する PC 右クリック・モバイル
+  500ms タッチ長押しで専用メニューを開く。`GET /api/threads/{server}/{board}/{thread_id}/preview`
+  で登録状態とタイトルを取得し、閲覧中スレッドタイトルとの正規化文字一致率（NFKC・空白除去・
+  連番数字の揺れ吸収を行った Bigram Dice + 編集距離）が閾値以上かつ未登録の別スレッドの
+  場合のみ「次スレとして登録」（閲覧中スレの `rating` を維持）と「新規スレッドとして登録」
+  （星 0）を提示する。タイトル空・取得失敗・低一致率では「新規スレッドとして登録」のみ出し、
+  既登録・現在閲覧中の URL では重複登録させず登録済み表示とする。登録後は即座に一覧を更新し、
+  閲覧を継続しつつ「このスレを開く」・共通の「リンクを開く」「URL をコピー」を提供する。
 - いずれの経路でも、新規登録直後（および既存行でも保存済み dat blob が 0 件のとき）に
   `refresh::refresh_thread` で初回 dat を即座に取得・保存する（空タイトル登録時は dat から
   タイトルも反映）。初回取得が一時失敗しても登録自体は成立させ、ログへ記録する。
@@ -298,8 +309,9 @@ dead/archived でも呼べる。
 | メソッド | パス | 用途 |
 | --- | --- | --- |
 | GET | `/api/favorites` | お気に入り一覧（順不同。並べ替えはフロント） |
-| POST | `/api/favorites` | 追加（URL 直接 or server/board/thread_id。登録直後に初回 dat を取得） |
+| POST | `/api/favorites` | 追加（URL 直接 or server/board/thread_id、任意の `rating` 0〜5。登録直後に初回 dat を取得） |
 | DELETE | `/api/favorites/{server}/{board}/{thread_id}` | 削除 |
+| GET | `/api/threads/{server}/{board}/{thread_id}/preview` | 任意 5ch スレッド URL の登録状態・タイトル取得（DB 優先 → `subject.txt` → `dat` 1 行目） |
 | GET | `…/{…}/dat` | 保存済み dat（サニタイズ済みレス配列） |
 | GET | `…/{…}/reload` | HEAD サイズ比較で必要なら dat 全文取得 |
 | PATCH | `…/{…}/progress` | 既読位置 `read_res` 更新 |

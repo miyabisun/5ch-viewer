@@ -1,5 +1,6 @@
 use crate::error::AppError;
-use crate::fivech::http;
+use crate::fivech::dat::title_from_dat;
+use crate::fivech::http::{self, DatFetch};
 use crate::fivech::images::extract_image_urls;
 use crate::fivech::next_thread::find_next_thread;
 use crate::fivech::post;
@@ -8,7 +9,7 @@ use crate::fivech::subject::SubjectEntry;
 use crate::fivech::url::{parse_thread_url, validate_ref};
 use crate::models::{
     AddRequest, ArchivedRequest, DatResponse, Favorite, PostRequest, ProgressRequest,
-    RatingRequest, ReloadResponse,
+    RatingRequest, ReloadResponse, ThreadPreviewResponse,
 };
 use crate::state::lock;
 use crate::state::AppState;
@@ -56,6 +57,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/favorites/{server}/{board}/{thread_id}/find-next",
             post(find_next),
+        )
+        .route(
+            "/api/threads/{server}/{board}/{thread_id}/preview",
+            get(thread_preview),
         )
 }
 
@@ -106,20 +111,38 @@ async fn list_archives(State(state): State<AppState>) -> Result<Json<Vec<Favorit
     Ok(Json(list_favorites(&conn, 1)?))
 }
 
-/// Add. Accepts a direct url or `server/board/thread_id`, fetches `board_name` from
-/// SETTING.TXT, and immediately fetches the initial dat when newly registered or when
-/// the stored dat blob still has 0 posts.
+/// Validates an optional star rating (defaults to 0; rejects values outside 0..=5).
+fn validate_rating(rating: Option<i64>) -> Result<i64, AppError> {
+    let value = rating.unwrap_or(0);
+    if !(0..=5).contains(&value) {
+        return Err(AppError::BadRequest("rating は 0〜5".into()));
+    }
+    Ok(value)
+}
+
+/// Add. Accepts a direct url or `server/board/thread_id`, validates optional `rating` (0..=5),
+/// fetches `board_name` from SETTING.TXT, and immediately fetches the initial dat when newly
+/// registered or when the stored dat blob still has 0 posts.
 async fn add(
     State(state): State<AppState>,
     Json(req): Json<AddRequest>,
 ) -> Result<Json<Value>, AppError> {
     let (server, board, thread_id) = resolve_ref(&req)?;
+    let rating = validate_rating(req.rating)?;
     let board_name =
         http::fetch_board_name(&state.http, &state.config.fivech_base_url, &server, &board).await;
     let title = req.title.unwrap_or_default();
     let needs_fetch = {
         let conn = lock(&state.db);
-        insert_favorite_needs_fetch(&conn, &server, &board, &thread_id, &board_name, &title)?
+        insert_favorite_needs_fetch(
+            &conn,
+            &server,
+            &board,
+            &thread_id,
+            &board_name,
+            &title,
+            rating,
+        )?
     };
     if needs_fetch {
         // Best-effort initial fetch: temporary failures are logged inside refresh_thread
@@ -140,13 +163,120 @@ fn insert_favorite_needs_fetch(
     thread_id: &str,
     board_name: &str,
     title: &str,
+    rating: i64,
 ) -> Result<bool, AppError> {
     let inserted = conn.execute(
-        "INSERT OR IGNORE INTO favorites (server, board, thread_id, board_name, title)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![server, board, thread_id, board_name, title],
+        "INSERT OR IGNORE INTO favorites (server, board, thread_id, board_name, title, rating)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![server, board, thread_id, board_name, title, rating],
     )?;
     Ok(inserted > 0 || refresh::count_blob_posts(conn, server, board, thread_id)? == 0)
+}
+
+struct StoredPreview {
+    title: String,
+    rating: i64,
+    archived: bool,
+}
+
+fn lookup_favorite_preview(
+    conn: &rusqlite::Connection,
+    server: &str,
+    board: &str,
+    thread_id: &str,
+) -> Result<Option<StoredPreview>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT title, rating, archived FROM favorites
+             WHERE server=?1 AND board=?2 AND thread_id=?3",
+            params![server, board, thread_id],
+            |r| {
+                Ok(StoredPreview {
+                    title: r.get(0)?,
+                    rating: r.get(1)?,
+                    archived: r.get::<_, i64>(2)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn title_from_subject(entries: &[SubjectEntry], thread_id: &str) -> Option<String> {
+    entries.iter().find_map(|entry| {
+        if entry.thread_id == thread_id {
+            let trimmed = entry.title.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns preview metadata for a 5ch thread URL without mutating the database.
+/// If the thread is already registered with a non-empty title, returns it immediately without
+/// contacting 5ch. Otherwise fetches `subject.txt` and falls back to the first line of `dat`.
+async fn thread_preview(
+    State(state): State<AppState>,
+    Path((server, board, thread_id)): ThreadPath,
+) -> Result<Json<ThreadPreviewResponse>, AppError> {
+    validate_ref(&server, &board, &thread_id)?;
+
+    let stored = {
+        let conn = lock(&state.db);
+        lookup_favorite_preview(&conn, &server, &board, &thread_id)?
+    };
+
+    if let Some(ref fav) = stored {
+        if !fav.title.trim().is_empty() {
+            return Ok(Json(ThreadPreviewResponse {
+                server,
+                board,
+                thread_id,
+                title: fav.title.clone(),
+                already_favorite: true,
+                rating: Some(fav.rating),
+                archived: fav.archived,
+            }));
+        }
+    }
+
+    let subject_res =
+        http::fetch_subject(&state.http, &state.config.fivech_base_url, &server, &board).await;
+
+    let title = match subject_res
+        .as_ref()
+        .ok()
+        .and_then(|entries| title_from_subject(entries, &thread_id))
+    {
+        Some(found) => found,
+        None => match http::fetch_dat(
+            &state.http,
+            &state.config.fivech_base_url,
+            &server,
+            &board,
+            &thread_id,
+        )
+        .await
+        {
+            Ok(DatFetch::Replace { bytes }) => {
+                let text = http::decode_shift_jis(&bytes);
+                title_from_dat(&text).unwrap_or_default()
+            }
+            Ok(DatFetch::Gone) => String::new(),
+            Err(_) if stored.is_some() => String::new(),
+            Err(dat_err) => return Err(dat_err),
+        },
+    };
+
+    Ok(Json(ThreadPreviewResponse {
+        server,
+        board,
+        thread_id,
+        title,
+        already_favorite: stored.is_some(),
+        rating: stored.as_ref().map(|f| f.rating),
+        archived: stored.as_ref().is_some_and(|f| f.archived),
+    }))
 }
 
 fn resolve_ref(req: &AddRequest) -> Result<(String, String, String), AppError> {
@@ -798,18 +928,39 @@ mod tests {
     #[test]
     fn insert_favorite_needs_fetch_tracks_new_empty_and_populated_rows() {
         let conn = setup();
-        // New row -> needs initial fetch.
+        // New row -> needs initial fetch and stores the requested rating.
         assert!(
-            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "", 3)
                 .unwrap(),
             "newly inserted row must request an initial fetch"
         );
-        // Existing row still holding 0 stored dat posts -> needs initial fetch.
+        let stored_rating: i64 = conn
+            .query_row(
+                "SELECT rating FROM favorites WHERE server=?1 AND board=?2 AND thread_id='2000000001'",
+                params![SERVER, BOARD],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_rating, 3, "initial rating must be persisted");
+
+        // Existing row still holding 0 stored dat posts -> needs initial fetch, keeps original rating.
         assert!(
-            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+            super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "", 5)
                 .unwrap(),
             "existing row with 0 stored dat posts must still request an initial fetch"
         );
+        let rating_after_dup: i64 = conn
+            .query_row(
+                "SELECT rating FROM favorites WHERE server=?1 AND board=?2 AND thread_id='2000000001'",
+                params![SERVER, BOARD],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rating_after_dup, 3,
+            "duplicate insert must not overwrite existing rating"
+        );
+
         // Once a dat post is stored, re-adding does not need an initial fetch.
         replace_blob(
             &conn,
@@ -821,10 +972,62 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "")
+            !super::insert_favorite_needs_fetch(&conn, SERVER, BOARD, "2000000001", "板", "", 0)
                 .unwrap(),
             "existing row with stored dat posts must skip initial fetch"
         );
+    }
+
+    #[test]
+    fn validate_rating_accepts_zero_to_five_and_rejects_out_of_range() {
+        assert_eq!(super::validate_rating(None).unwrap(), 0);
+        for valid in 0..=5 {
+            assert_eq!(super::validate_rating(Some(valid)).unwrap(), valid);
+        }
+        assert!(super::validate_rating(Some(-1)).is_err());
+        assert!(super::validate_rating(Some(6)).is_err());
+    }
+
+    #[test]
+    fn lookup_favorite_preview_and_title_from_subject_handle_stored_and_subject_cases() {
+        let conn = setup();
+        conn.execute(
+            "UPDATE favorites SET title='保存タイトル', rating=4, archived=1
+             WHERE server=?1 AND board=?2 AND thread_id=?3",
+            params![SERVER, BOARD, THREAD],
+        )
+        .unwrap();
+
+        let stored = super::lookup_favorite_preview(&conn, SERVER, BOARD, THREAD)
+            .unwrap()
+            .expect("existing row must be found");
+        assert_eq!(stored.title, "保存タイトル");
+        assert_eq!(stored.rating, 4);
+        assert!(stored.archived);
+        assert!(
+            super::lookup_favorite_preview(&conn, SERVER, BOARD, "9999999999")
+                .unwrap()
+                .is_none()
+        );
+
+        let entries = vec![
+            SubjectEntry {
+                thread_id: "1001".into(),
+                title: "  次スレタイトル  ".into(),
+                res_count: 10,
+            },
+            SubjectEntry {
+                thread_id: "1002".into(),
+                title: "   ".into(),
+                res_count: 1,
+            },
+        ];
+        assert_eq!(
+            super::title_from_subject(&entries, "1001"),
+            Some("次スレタイトル".to_string())
+        );
+        assert_eq!(super::title_from_subject(&entries, "1002"), None);
+        assert_eq!(super::title_from_subject(&entries, "9999"), None);
     }
 
     /// Reads the stored `read_res` of the fixture favorite.
